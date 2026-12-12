@@ -1,0 +1,17 @@
+{
+  "name": "study-portal-browser-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated Playwright Chromium worker and WebSocket screencast gateway",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "jose": "^6.0.10",
+    "playwright": "^1.51.0",
+    "ws": "^8.18.1"
+  }
+}

@@ -12,6 +12,7 @@ import Navbar from "@/components/student/Navbar";
 import Footer from "@/components/layout/Footer";
 import ChatWidget from "@/components/layout/ChatWidget";
 import CloudBrowserView from "@/components/browser/CloudBrowserView";
+import SharedSessionViewerClient from "@/components/browser/SharedSessionViewerClient";
 
 async function CloudSessionContent({ params, searchParams }) {
   const { uniqueToken } = await params;
@@ -23,70 +24,86 @@ async function CloudSessionContent({ params, searchParams }) {
     redirect("/browser");
   }
 
-  const db = await connectDB();
-
-  let session = null;
-  let application = null;
-
-  if (db) {
-    const sessionDoc = await Session.findOne({ uniqueToken }).lean();
-    if (sessionDoc) {
-      session = JSON.parse(JSON.stringify(sessionDoc));
-      const applicationDoc = await Application.findOne({
-        userId: session.userId,
-      }).lean();
-      application = applicationDoc
-        ? JSON.parse(JSON.stringify(applicationDoc))
-        : null;
-    }
-  } else {
-    session = getFallbackSessionByToken(uniqueToken);
-    if (session) {
-      application = getFallbackApplication(session.userId);
-    }
-  }
-
-  // Fallback to URL snapshot if another browser or serverless instance opens the shared link
+  // Check if this is a legacy static snapshot link
   const snapshot = snapshotParam ? decodeSessionSnapshot(snapshotParam) : null;
+  let legacySession = null;
+  let legacyApplication = null;
 
-  if (!session && !snapshot) {
-    redirect("/browser");
+  if (snapshot || uniqueToken.startsWith("sb-")) {
+    const db = await connectDB();
+    if (db) {
+      const sessionDoc = await Session.findOne({ uniqueToken }).lean();
+      if (sessionDoc) {
+        legacySession = JSON.parse(JSON.stringify(sessionDoc));
+        const appDoc = await Application.findOne({
+          userId: legacySession.userId,
+        }).lean();
+        legacyApplication = appDoc ? JSON.parse(JSON.stringify(appDoc)) : null;
+      }
+    } else {
+      legacySession = getFallbackSessionByToken(uniqueToken);
+      if (legacySession) {
+        legacyApplication = getFallbackApplication(legacySession.userId);
+      }
+    }
   }
 
-  const centres =
-    (session?.centres?.length > 0 ? session.centres : null) ||
-    (application?.centres?.length > 0 ? application.centres : null) ||
-    snapshot?.centres ||
-    [];
-  const startDate =
-    session?.startDate || application?.startDate || snapshot?.startDate || "";
-  const endDate =
-    session?.endDate || application?.endDate || snapshot?.endDate || "";
-  const foundSlot = session?.foundSlot || snapshot?.foundSlot || null;
-  const alertsActive =
-    (session?.status || snapshot?.status || "ACTIVE") === "ACTIVE";
+  if (legacySession || snapshot) {
+    const centres =
+      (legacySession?.centres?.length > 0 ? legacySession.centres : null) ||
+      (legacyApplication?.centres?.length > 0
+        ? legacyApplication.centres
+        : null) ||
+      snapshot?.centres ||
+      [];
+    const startDate =
+      legacySession?.startDate ||
+      legacyApplication?.startDate ||
+      snapshot?.startDate ||
+      "";
+    const endDate =
+      legacySession?.endDate ||
+      legacyApplication?.endDate ||
+      snapshot?.endDate ||
+      "";
+    const foundSlot = legacySession?.foundSlot || snapshot?.foundSlot || null;
+    const alertsActive =
+      (legacySession?.status || snapshot?.status || "ACTIVE") === "ACTIVE";
 
-  const sharePath = buildSharePath(uniqueToken, {
-    centres,
-    startDate,
-    endDate,
-    foundSlot,
-    status: alertsActive ? "ACTIVE" : "PAUSED",
-  });
+    const sharePath = buildSharePath(uniqueToken, {
+      centres,
+      startDate,
+      endDate,
+      foundSlot,
+      status: alertsActive ? "ACTIVE" : "PAUSED",
+    });
 
+    return (
+      <div className="min-h-screen flex flex-col bg-[var(--bg-page)] text-[var(--text-main)]">
+        <Navbar hasActiveSession={alertsActive} />
+        <main className="flex-1">
+          <CloudBrowserView
+            centres={centres}
+            startDate={startDate}
+            endDate={endDate}
+            foundSlot={foundSlot}
+            uniqueToken={uniqueToken}
+            sharePath={sharePath}
+            alertsActive={alertsActive}
+          />
+        </main>
+        <Footer />
+        <ChatWidget />
+      </div>
+    );
+  }
+
+  // Live persistent shared browser session (server-validated via /api/browser-sessions/join)
   return (
     <div className="min-h-screen flex flex-col bg-[var(--bg-page)] text-[var(--text-main)]">
-      <Navbar hasActiveSession={alertsActive} />
+      <Navbar hasActiveSession={true} />
       <main className="flex-1">
-        <CloudBrowserView
-          centres={centres}
-          startDate={startDate}
-          endDate={endDate}
-          foundSlot={foundSlot}
-          uniqueToken={uniqueToken}
-          sharePath={sharePath}
-          alertsActive={alertsActive}
-        />
+        <SharedSessionViewerClient token={uniqueToken} />
       </main>
       <Footer />
       <ChatWidget />

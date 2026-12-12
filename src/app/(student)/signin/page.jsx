@@ -1,27 +1,39 @@
-import Link from "next/link";
+import { Suspense } from "react";
+import { redirect } from "next/navigation";
+import { requireAuthUser } from "@/lib/sessionSecurity";
+import SignInForm from "@/components/auth/SignInForm";
 
 export const metadata = {
-  title: "Sign in | Study Portal",
+  title: "Sign In | Study Portal",
+  description:
+    "Sign in to Study Portal to access your dashboard, booking preferences, and persistent UK cloud browser sessions.",
 };
 
-export default function SignInPlaceholderPage() {
+async function SignInContent({ searchParams }) {
+  const user = await requireAuthUser();
+  if (user) {
+    redirect(user.role === "ADMIN" ? "/admin" : "/dashboard");
+  }
+
+  const resolvedParams = await searchParams;
+  const redirectTo =
+    typeof resolvedParams?.redirect === "string" ? resolvedParams.redirect : "";
+
+  return <SignInForm redirectTo={redirectTo} />;
+}
+
+function SignInSkeleton() {
   return (
-    <section className="max-w-md mx-auto px-4 sm:px-6 py-16">
-      <div className="rounded-[20px] bg-[var(--bg-card)] border border-[var(--border-soft)] p-6 sm:p-8 space-y-4 text-center">
-        <h1 className="font-display text-2xl font-semibold text-[var(--text-main)]">
-          Sign in to Study Portal
-        </h1>
-        <p className="text-sm text-[var(--text-muted)]">
-          Account sign-in placeholder page. You can start configuring your
-          centres directly from the Home page.
-        </p>
-        <Link
-          href="/"
-          className="inline-flex items-center justify-center w-full h-[48px] rounded-[12px] bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-sm font-semibold transition-colors"
-        >
-          Back to Home →
-        </Link>
-      </div>
+    <section className="max-w-[1120px] mx-auto px-4 sm:px-6 py-12">
+      <div className="h-[460px] rounded-[24px] bg-[var(--bg-card)] border border-[var(--border-soft)] animate-pulse" />
     </section>
+  );
+}
+
+export default function SignInPage({ searchParams }) {
+  return (
+    <Suspense fallback={<SignInSkeleton />}>
+      <SignInContent searchParams={searchParams} />
+    </Suspense>
   );
 }

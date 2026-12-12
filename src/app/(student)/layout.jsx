@@ -1,5 +1,6 @@
 import { Suspense } from "react";
 import { getCurrentUser } from "@/lib/auth";
+import { requireAuthUser } from "@/lib/sessionSecurity";
 import { connectDB } from "@/lib/db";
 import { getFallbackSession } from "@/lib/fallbackStore";
 import Session from "@/models/Session";
@@ -8,7 +9,10 @@ import Footer from "@/components/layout/Footer";
 import ChatWidget from "@/components/layout/ChatWidget";
 
 async function StudentLayoutContent({ children }) {
-  const user = await getCurrentUser();
+  const [user, authUser] = await Promise.all([
+    getCurrentUser(),
+    requireAuthUser(),
+  ]);
   const db = await connectDB();
 
   let hasActiveSession = false;
@@ -27,7 +31,7 @@ async function StudentLayoutContent({ children }) {
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--bg-page)] text-[var(--text-main)]">
-      <Navbar hasActiveSession={hasActiveSession} />
+      <Navbar hasActiveSession={hasActiveSession} user={authUser} />
       <main className="flex-1">{children}</main>
       <Footer />
       <ChatWidget />
