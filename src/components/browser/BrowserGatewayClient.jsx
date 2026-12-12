@@ -6,7 +6,7 @@ import LiveBrowserWorkspace from "@/components/browser/LiveBrowserWorkspace";
 import SessionSharePanel from "@/components/browser/SessionSharePanel";
 
 const DEFAULT_PORTAL_URL =
-  "https://www.gov.uk/";
+  "https://www.gov.uk/book-driving-test";
 
 const STATUS_BADGES = {
   PROVISIONING:

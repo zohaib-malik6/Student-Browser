@@ -1,16 +1,16 @@
-import { NextResponse } from "next/server";
-import { connectDB } from "@/lib/db";
-import BrowserSession from "@/models/BrowserSession";
-import SessionParticipant from "@/models/SessionParticipant";
-import SessionShare from "@/models/SessionShare";
+import { NextResponse } from 'next/server';
+import { connectDB } from '@/lib/db';
+import BrowserSession from '@/models/BrowserSession';
+import SessionParticipant from '@/models/SessionParticipant';
+import SessionShare from '@/models/SessionShare';
 import {
   checkRateLimit,
   generateSecureId,
   requireAuthUser,
   resolveAuthorizedTargetUrl,
   signStreamTicket,
-} from "@/lib/sessionSecurity";
-import { getPublicWorkerWsUrl, startWorkerSession } from "@/lib/workerClient";
+} from '@/lib/sessionSecurity';
+import { getPublicWorkerWsUrl, startWorkerSession } from '@/lib/workerClient';
 
 const DEFAULT_SESSION_TTL_MINUTES = 120;
 const MAX_SESSIONS_PER_USER = 2;
@@ -22,11 +22,9 @@ function getMaxConcurrentSessions() {
 
 function getSessionTtlMinutes() {
   const parsed = Number(
-    process.env.BROWSER_SESSION_TTL_MINUTES || DEFAULT_SESSION_TTL_MINUTES,
+    process.env.BROWSER_SESSION_TTL_MINUTES || DEFAULT_SESSION_TTL_MINUTES
   );
-  return Number.isFinite(parsed) && parsed >= 5
-    ? parsed
-    : DEFAULT_SESSION_TTL_MINUTES;
+  return Number.isFinite(parsed) && parsed >= 5 ? parsed : DEFAULT_SESSION_TTL_MINUTES;
 }
 
 export async function GET() {
@@ -34,19 +32,16 @@ export async function GET() {
     const user = await requireAuthUser();
     if (!user) {
       return NextResponse.json(
-        { error: "Authentication required. Please sign in." },
-        { status: 401 },
+        { error: 'Authentication required. Please sign in.' },
+        { status: 401 }
       );
     }
 
     const db = await connectDB();
     if (!db) {
       return NextResponse.json(
-        {
-          error:
-            "Database unavailable. Configure MONGODB_URI for live sessions.",
-        },
-        { status: 503 },
+        { error: 'Database unavailable. Configure MONGODB_URI for live sessions.' },
+        { status: 503 }
       );
     }
 
@@ -56,19 +51,19 @@ export async function GET() {
     await BrowserSession.updateMany(
       {
         ownerId: user.userId,
-        status: { $in: ["PROVISIONING", "RUNNING", "IDLE", "DISCONNECTED"] },
+        status: { $in: ['PROVISIONING', 'RUNNING', 'IDLE', 'DISCONNECTED'] },
         expiresAt: { $lte: now },
       },
       {
         $set: {
-          status: "EXPIRED",
-          browserStatus: "SESSION_EXPIRED",
-          connectionStatus: "OFFLINE",
+          status: 'EXPIRED',
+          browserStatus: 'SESSION_EXPIRED',
+          connectionStatus: 'OFFLINE',
           ownerConnected: false,
           activeViewerCount: 0,
-          statusReason: "Session reached its maximum configured lifetime.",
+          statusReason: 'Session reached its maximum configured lifetime.',
         },
-      },
+      }
     );
 
     const sessions = await BrowserSession.find({ ownerId: user.userId })
@@ -86,30 +81,27 @@ export async function GET() {
               revokedAt: null,
               $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
             })
-              .select("sessionId shareId")
+              .select('sessionId shareId')
               .lean(),
             SessionParticipant.find({
               sessionId: { $in: sessionIds },
               revokedAt: null,
             })
-              .select("sessionId role connectionStatus")
+              .select('sessionId role connectionStatus')
               .lean(),
           ])
         : [[], []];
 
     const shareCountMap = new Map();
     for (const share of activeShares) {
-      shareCountMap.set(
-        share.sessionId,
-        (shareCountMap.get(share.sessionId) || 0) + 1,
-      );
+      shareCountMap.set(share.sessionId, (shareCountMap.get(share.sessionId) || 0) + 1);
     }
 
     const participantCountMap = new Map();
     for (const p of activeParticipants) {
       participantCountMap.set(
         p.sessionId,
-        (participantCountMap.get(p.sessionId) || 0) + 1,
+        (participantCountMap.get(p.sessionId) || 0) + 1
       );
     }
 
@@ -121,10 +113,10 @@ export async function GET() {
 
     return NextResponse.json({ sessions: enriched }, { status: 200 });
   } catch (error) {
-    console.error("GET /api/browser-sessions error:", error);
+    console.error('GET /api/browser-sessions error:', error);
     return NextResponse.json(
-      { error: "Failed to load browser sessions." },
-      { status: 500 },
+      { error: 'Failed to load browser sessions.' },
+      { status: 500 }
     );
   }
 }
@@ -134,8 +126,8 @@ export async function POST(request) {
     const user = await requireAuthUser();
     if (!user) {
       return NextResponse.json(
-        { error: "Authentication required. Please sign in." },
-        { status: 401 },
+        { error: 'Authentication required. Please sign in.' },
+        { status: 401 }
       );
     }
 
@@ -151,19 +143,16 @@ export async function POST(request) {
         },
         {
           status: 429,
-          headers: { "Retry-After": String(rl.retryAfterSec) },
-        },
+          headers: { 'Retry-After': String(rl.retryAfterSec) },
+        }
       );
     }
 
     const db = await connectDB();
     if (!db) {
       return NextResponse.json(
-        {
-          error:
-            "Database unavailable. Configure MONGODB_URI for live sessions.",
-        },
-        { status: 503 },
+        { error: 'Database unavailable. Configure MONGODB_URI for live sessions.' },
+        { status: 503 }
       );
     }
 
@@ -178,22 +167,22 @@ export async function POST(request) {
     // Clean up any stale expired sessions first so capacity counts are accurate
     await BrowserSession.updateMany(
       {
-        status: { $in: ["PROVISIONING", "RUNNING", "IDLE", "DISCONNECTED"] },
+        status: { $in: ['PROVISIONING', 'RUNNING', 'IDLE', 'DISCONNECTED'] },
         expiresAt: { $lte: now },
       },
       {
         $set: {
-          status: "EXPIRED",
-          browserStatus: "SESSION_EXPIRED",
-          connectionStatus: "OFFLINE",
+          status: 'EXPIRED',
+          browserStatus: 'SESSION_EXPIRED',
+          connectionStatus: 'OFFLINE',
           ownerConnected: false,
           activeViewerCount: 0,
-          statusReason: "Session reached its maximum configured lifetime.",
+          statusReason: 'Session reached its maximum configured lifetime.',
         },
-      },
+      }
     );
 
-    const activeStatuses = ["PROVISIONING", "RUNNING", "IDLE", "DISCONNECTED"];
+    const activeStatuses = ['PROVISIONING', 'RUNNING', 'IDLE', 'DISCONNECTED'];
 
     const [userActiveCount, totalActiveCount] = await Promise.all([
       BrowserSession.countDocuments({
@@ -210,7 +199,7 @@ export async function POST(request) {
         {
           error: `You already have ${userActiveCount} active browser session(s). Stop an existing session before creating another.`,
         },
-        { status: 409 },
+        { status: 409 }
       );
     }
 
@@ -219,22 +208,24 @@ export async function POST(request) {
       return NextResponse.json(
         {
           error:
-            "All remote browser slots are currently in use. Please try again shortly.",
+            'All remote browser slots are currently in use. Please try again shortly.',
         },
-        { status: 503 },
+        { status: 503 }
       );
     }
 
-    const sessionId = generateSecureId("bs");
-    const ownerParticipantId = generateSecureId("prt");
-    const expiresAt = new Date(now.getTime() + getSessionTtlMinutes() * 60_000);
+    const sessionId = generateSecureId('bs');
+    const ownerParticipantId = generateSecureId('prt');
+    const expiresAt = new Date(
+      now.getTime() + getSessionTtlMinutes() * 60_000
+    );
 
     const createdSession = await BrowserSession.create({
       sessionId,
       ownerId: user.userId,
-      status: "PROVISIONING",
-      browserStatus: "LAUNCHING",
-      connectionStatus: "OFFLINE",
+      status: 'PROVISIONING',
+      browserStatus: 'LAUNCHING',
+      connectionStatus: 'OFFLINE',
       targetUrl: targetCheck.url,
       currentUrl: targetCheck.url,
       lastActivityAt: now,
@@ -245,9 +236,9 @@ export async function POST(request) {
       participantId: ownerParticipantId,
       sessionId,
       userId: user.userId,
-      displayName: user.fullName || user.email || "Session Owner",
-      role: "OWNER",
-      connectionStatus: "DISCONNECTED",
+      displayName: user.fullName || user.email || 'Session Owner',
+      role: 'OWNER',
+      connectionStatus: 'DISCONNECTED',
       joinedAt: now,
       lastSeenAt: now,
     });
@@ -264,22 +255,22 @@ export async function POST(request) {
         { sessionId },
         {
           $set: {
-            status: "FAILED",
-            browserStatus: "CRASHED",
-            connectionStatus: "OFFLINE",
+            status: 'FAILED',
+            browserStatus: 'CRASHED',
+            connectionStatus: 'OFFLINE',
             statusReason:
-              workerErr.message || "Browser worker failed to launch session.",
+              workerErr.message || 'Browser worker failed to launch session.',
           },
-        },
+        }
       );
 
       return NextResponse.json(
         {
           error:
             workerErr.message ||
-            "Unable to provision remote browser on worker node.",
+            'Unable to provision remote browser on worker node.',
         },
-        { status: 502 },
+        { status: 502 }
       );
     }
 
@@ -287,24 +278,24 @@ export async function POST(request) {
       { sessionId },
       {
         $set: {
-          workerId: workerData.workerId || "worker-1",
-          status: workerData.status || "RUNNING",
-          browserStatus: workerData.browserStatus || "READY",
+          workerId: workerData.workerId || 'worker-1',
+          status: workerData.status || 'RUNNING',
+          browserStatus: workerData.browserStatus || 'READY',
           currentUrl: workerData.currentUrl || targetCheck.url,
-          pageTitle: workerData.pageTitle || "",
+          pageTitle: workerData.pageTitle || '',
           lastHeartbeatAt: new Date(),
           lastActivityAt: new Date(),
         },
       },
-      { new: true },
+      { new: true }
     ).lean();
 
     const streamTicket = await signStreamTicket({
       sessionId,
       participantId: ownerParticipantId,
       userId: user.userId,
-      role: "OWNER",
-      displayName: user.fullName || user.email || "Session Owner",
+      role: 'OWNER',
+      displayName: user.fullName || user.email || 'Session Owner',
     });
 
     return NextResponse.json(
@@ -312,17 +303,17 @@ export async function POST(request) {
         success: true,
         session: JSON.parse(JSON.stringify(updatedSession || createdSession)),
         participantId: ownerParticipantId,
-        role: "OWNER",
+        role: 'OWNER',
         streamTicket,
         workerWsUrl: getPublicWorkerWsUrl(),
       },
-      { status: 201 },
+      { status: 201 }
     );
   } catch (error) {
-    console.error("POST /api/browser-sessions error:", error);
+    console.error('POST /api/browser-sessions error:', error);
     return NextResponse.json(
-      { error: "Failed to create browser session." },
-      { status: 500 },
+      { error: 'Failed to create browser session.' },
+      { status: 500 }
     );
   }
 }

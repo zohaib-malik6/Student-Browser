@@ -3,7 +3,7 @@ import { SignJWT, jwtVerify } from "jose";
 import { cookies } from "next/headers";
 import { COOKIE_NAME, DEFAULT_STUDENT_USER, verifyToken } from "@/lib/auth";
 
-const DEFAULT_TARGET_URL = "https://www.gov.uk/";
+const DEFAULT_TARGET_URL = "https://www.gov.uk/book-driving-test";
 const ALLOWED_TICKET_ROLES = new Set(["OWNER", "EDITOR", "VIEWER"]);
 
 function getStreamTicketSecret() {
