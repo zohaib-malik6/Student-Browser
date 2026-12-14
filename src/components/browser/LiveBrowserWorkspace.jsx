@@ -64,6 +64,8 @@ const PREVENTED_KEYS = new Set([
   " ",
 ]);
 
+const TERMINAL_STATES = ["STOPPED", "EXPIRED", "FAILED"];
+
 export default function LiveBrowserWorkspace({
   session,
   role = "VIEWER",
@@ -84,8 +86,12 @@ export default function LiveBrowserWorkspace({
   const canvasRef = useRef(null);
   const wsRef = useRef(null);
   const reconnectTimerRef = useRef(null);
+  const clientPingTimerRef = useRef(null);
   const lastMoveSentRef = useRef(0);
   const manualCloseRef = useRef(false);
+  const viewportRef = useRef({ width: 1280, height: 800 });
+  const onRequestFreshTicketRef = useRef(onRequestFreshTicket);
+  const onSessionStateChangeRef = useRef(onSessionStateChange);
   const wheelAccumRef = useRef({
     deltaX: 0,
     deltaY: 0,
@@ -110,6 +116,18 @@ export default function LiveBrowserWorkspace({
   const [stopping, setStopping] = useState(false);
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
+
+  useEffect(() => {
+    onRequestFreshTicketRef.current = onRequestFreshTicket;
+  }, [onRequestFreshTicket]);
+
+  useEffect(() => {
+    onSessionStateChangeRef.current = onSessionStateChange;
+  }, [onSessionStateChange]);
+
+  useEffect(() => {
+    viewportRef.current = viewport;
+  }, [viewport]);
 
   useEffect(() => {
     if (streamTicket) {
@@ -174,212 +192,229 @@ export default function LiveBrowserWorkspace({
     }
   };
 
-  // Draw incoming base64 JPEG frame onto HTML5 Canvas
-  const renderFrame = useCallback(
-    (base64Jpeg) => {
-      const canvas = canvasRef.current;
-      if (!canvas || !base64Jpeg) return;
+  // Stable frame renderer using viewportRef so WebSocket effect never re-triggers
+  const renderFrame = useCallback((base64Jpeg) => {
+    const canvas = canvasRef.current;
+    if (!canvas || !base64Jpeg) return;
 
-      const img = new Image();
-      img.onload = () => {
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return;
-        if (
-          canvas.width !== viewport.width ||
-          canvas.height !== viewport.height
-        ) {
-          canvas.width = viewport.width;
-          canvas.height = viewport.height;
-        }
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        setHasFirstFrame(true);
-      };
-      img.src = `data:image/jpeg;base64,${base64Jpeg}`;
-    },
-    [viewport.height, viewport.width],
-  );
+    const img = new Image();
+    img.onload = () => {
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      const { width, height } = viewportRef.current;
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      setHasFirstFrame(true);
+    };
+    img.src = `data:image/jpeg;base64,${base64Jpeg}`;
+  }, []);
 
-  // Manage WebSocket lifecycle with automatic ticket refresh & reconnect
+  // React to external terminal session updates without tearing down active streams on normal updates
   useEffect(() => {
-    if (!session?.sessionId || !workerWsUrl || !ticket) return;
-
-    const terminalStates = ["STOPPED", "EXPIRED", "FAILED"];
-    if (terminalStates.includes(session.status)) {
+    if (session?.status && TERMINAL_STATES.includes(session.status)) {
+      manualCloseRef.current = true;
       setStreamState(session.status);
       setStatusNotice(
         session.statusReason ||
           `This session is ${session.status.toLowerCase()}.`,
       );
-      return;
+      if (wsRef.current && wsRef.current.readyState <= 1) {
+        wsRef.current.close(1000, "Session ended");
+      }
     }
+  }, [session?.status, session?.statusReason]);
+
+  // Manage WebSocket lifecycle cleanly without re-render disconnect loops
+  useEffect(() => {
+    if (!session?.sessionId || !workerWsUrl || !ticket) return;
+    if (TERMINAL_STATES.includes(session?.status)) return;
 
     manualCloseRef.current = false;
-    let activeSocket = null;
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
 
-    const connectSocket = async (activeTicket) => {
-      if (manualCloseRef.current) return;
+    const cleanBase = workerWsUrl.replace(/\/+$/, "");
+    const wsEndpoint = `${cleanBase}/ws/stream?ticket=${encodeURIComponent(
+      ticket,
+    )}`;
 
-      setStreamState((prev) =>
-        prev === "CONNECTED" ? "CONNECTED" : "CONNECTING",
-      );
+    setStreamState((prev) =>
+      prev === "CONNECTED" ? "CONNECTED" : "CONNECTING",
+    );
 
-      const cleanBase = workerWsUrl.replace(/\/+$/, "");
-      const wsEndpoint = `${cleanBase}/ws/stream?ticket=${encodeURIComponent(
-        activeTicket,
-      )}`;
+    const ws = new WebSocket(wsEndpoint);
+    wsRef.current = ws;
 
-      const ws = new WebSocket(wsEndpoint);
-      activeSocket = ws;
-      wsRef.current = ws;
+    ws.onopen = () => {
+      if (manualCloseRef.current) {
+        ws.close(1000, "Unmounted");
+        return;
+      }
+      setStreamState("CONNECTED");
+      setStatusNotice("");
 
-      ws.onopen = () => {
-        if (manualCloseRef.current) {
-          ws.close();
-          return;
+      // Keep ngrok / proxy WebSocket alive when page is idle
+      if (clientPingTimerRef.current) {
+        clearInterval(clientPingTimerRef.current);
+      }
+      clientPingTimerRef.current = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "ping" }));
         }
-        setStreamState("CONNECTED");
-        setStatusNotice("");
-      };
-
-      ws.onmessage = (event) => {
-        let msg;
-        try {
-          msg = JSON.parse(event.data);
-        } catch {
-          return;
-        }
-
-        if (msg.type === "connected") {
-          setStreamState("CONNECTED");
-          if (msg.viewport?.width && msg.viewport?.height) {
-            setViewport({
-              width: msg.viewport.width,
-              height: msg.viewport.height,
-            });
-          }
-          if (msg.currentUrl) setCurrentUrl(msg.currentUrl);
-          if (msg.pageTitle) setPageTitle(msg.pageTitle);
-          if (Array.isArray(msg.participants)) {
-            setConnectedParticipants(msg.participants);
-          }
-          return;
-        }
-
-        if (msg.type === "frame") {
-          renderFrame(msg.data);
-          if (msg.currentUrl) setCurrentUrl(msg.currentUrl);
-          if (msg.pageTitle) setPageTitle(msg.pageTitle);
-          return;
-        }
-
-        if (msg.type === "navigation") {
-          if (msg.currentUrl) setCurrentUrl(msg.currentUrl);
-          if (msg.pageTitle) setPageTitle(msg.pageTitle);
-          return;
-        }
-
-        if (msg.type === "participants" && Array.isArray(msg.participants)) {
-          setConnectedParticipants(msg.participants);
-          return;
-        }
-
-        if (msg.type === "notice" && msg.message) {
-          setStatusNotice(msg.message);
-          return;
-        }
-
-        if (msg.type === "revoked") {
-          manualCloseRef.current = true;
-          setStreamState("REVOKED");
-          setStatusNotice(
-            msg.message ||
-              "Your access to this shared session was revoked by the owner.",
-          );
-          return;
-        }
-
-        if (msg.type === "session_state") {
-          const nextStatus = msg.status || "DISCONNECTED";
-          if (["EXPIRED", "STOPPED", "FAILED"].includes(nextStatus)) {
-            manualCloseRef.current = true;
-            setStreamState(nextStatus);
-            setStatusNotice(
-              msg.statusReason || `Session is ${nextStatus.toLowerCase()}.`,
-            );
-          }
-          onSessionStateChange?.(msg);
-          return;
-        }
-
-        if (msg.type === "error" && msg.message) {
-          setStatusNotice(msg.message);
-        }
-      };
-
-      ws.onclose = async (closeEvent) => {
-        if (manualCloseRef.current) return;
-
-        if (closeEvent.code === 4003) {
-          manualCloseRef.current = true;
-          setStreamState("REVOKED");
-          setStatusNotice(
-            closeEvent.reason ||
-              "Your access to this shared session was revoked by the owner.",
-          );
-          return;
-        }
-
-        if (closeEvent.code === 4004) {
-          manualCloseRef.current = true;
-          setStreamState("EXPIRED");
-          setStatusNotice(
-            closeEvent.reason || "This browser session is no longer active.",
-          );
-          return;
-        }
-
-        if (closeEvent.code === 4001 && onRequestFreshTicket) {
-          setStreamState("RECONNECTING");
-          const fresh = await onRequestFreshTicket();
-          if (fresh) {
-            setTicket(fresh);
-            return;
-          }
-        }
-
-        setStreamState("RECONNECTING");
-        setStatusNotice(
-          "Connection interrupted. Remote browser remains active — reconnecting...",
-        );
-
-        reconnectTimerRef.current = setTimeout(() => {
-          setReconnectAttempt((n) => n + 1);
-        }, 2500);
-      };
+      }, 15000);
     };
 
-    connectSocket(ticket);
+    ws.onmessage = (event) => {
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+
+      if (msg.type === "pong") {
+        return;
+      }
+
+      if (msg.type === "connected") {
+        setStreamState("CONNECTED");
+        setStatusNotice("");
+        if (msg.viewport?.width && msg.viewport?.height) {
+          setViewport({
+            width: msg.viewport.width,
+            height: msg.viewport.height,
+          });
+        }
+        if (msg.currentUrl) setCurrentUrl(msg.currentUrl);
+        if (msg.pageTitle) setPageTitle(msg.pageTitle);
+        if (Array.isArray(msg.participants)) {
+          setConnectedParticipants(msg.participants);
+        }
+        return;
+      }
+
+      if (msg.type === "frame") {
+        renderFrame(msg.data);
+        if (msg.currentUrl) setCurrentUrl(msg.currentUrl);
+        if (msg.pageTitle) setPageTitle(msg.pageTitle);
+        return;
+      }
+
+      if (msg.type === "navigation") {
+        if (msg.currentUrl) setCurrentUrl(msg.currentUrl);
+        if (msg.pageTitle) setPageTitle(msg.pageTitle);
+        return;
+      }
+
+      if (msg.type === "participants" && Array.isArray(msg.participants)) {
+        setConnectedParticipants(msg.participants);
+        return;
+      }
+
+      if (msg.type === "notice" && msg.message) {
+        setStatusNotice(msg.message);
+        return;
+      }
+
+      if (msg.type === "revoked") {
+        manualCloseRef.current = true;
+        setStreamState("REVOKED");
+        setStatusNotice(
+          msg.message ||
+            "Your access to this shared session was revoked by the owner.",
+        );
+        return;
+      }
+
+      if (msg.type === "session_state") {
+        const nextStatus = msg.status || "DISCONNECTED";
+        if (TERMINAL_STATES.includes(nextStatus)) {
+          manualCloseRef.current = true;
+          setStreamState(nextStatus);
+          setStatusNotice(
+            msg.statusReason || `Session is ${nextStatus.toLowerCase()}.`,
+          );
+        }
+        onSessionStateChangeRef.current?.(msg);
+        return;
+      }
+
+      if (msg.type === "error" && msg.message) {
+        setStatusNotice(msg.message);
+      }
+    };
+
+    ws.onclose = async (closeEvent) => {
+      if (clientPingTimerRef.current) {
+        clearInterval(clientPingTimerRef.current);
+        clientPingTimerRef.current = null;
+      }
+
+      if (manualCloseRef.current) return;
+
+      if (closeEvent.code === 4003) {
+        manualCloseRef.current = true;
+        setStreamState("REVOKED");
+        setStatusNotice(
+          closeEvent.reason ||
+            "Your access to this shared session was revoked by the owner.",
+        );
+        return;
+      }
+
+      if (closeEvent.code === 4004) {
+        manualCloseRef.current = true;
+        setStreamState("EXPIRED");
+        setStatusNotice(
+          closeEvent.reason || "This browser session is no longer active.",
+        );
+        return;
+      }
+
+      if (closeEvent.code === 4001 && onRequestFreshTicketRef.current) {
+        setStreamState("RECONNECTING");
+        const fresh = await onRequestFreshTicketRef.current();
+        if (fresh && !manualCloseRef.current) {
+          setTicket(fresh);
+          return;
+        }
+      }
+
+      setStreamState("RECONNECTING");
+      setStatusNotice(
+        "Connection interrupted. Remote browser remains active — reconnecting...",
+      );
+
+      reconnectTimerRef.current = setTimeout(() => {
+        if (!manualCloseRef.current) {
+          setReconnectAttempt((n) => n + 1);
+        }
+      }, 3000);
+    };
 
     return () => {
       manualCloseRef.current = true;
       if (reconnectTimerRef.current) {
         clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
       }
-      if (activeSocket && activeSocket.readyState <= 1) {
-        activeSocket.close(1000, "Component unmounted");
+      if (clientPingTimerRef.current) {
+        clearInterval(clientPingTimerRef.current);
+        clientPingTimerRef.current = null;
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.close(1000, "Component unmounted");
+      } else if (ws.readyState === WebSocket.CONNECTING) {
+        ws.onopen = () => ws.close(1000, "Component unmounted");
       }
     };
-  }, [
-    session?.sessionId,
-    session?.status,
-    session?.statusReason,
-    workerWsUrl,
-    ticket,
-    reconnectAttempt,
-    renderFrame,
-    onRequestFreshTicket,
-    onSessionStateChange,
-  ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.sessionId, workerWsUrl, ticket, reconnectAttempt, renderFrame]);
 
   const sendControlInput = useCallback(
     (payload) => {
@@ -572,8 +607,8 @@ export default function LiveBrowserWorkspace({
 
   const handleManualReconnect = async () => {
     setStatusNotice("Refreshing stream connection...");
-    if (onRequestFreshTicket) {
-      const fresh = await onRequestFreshTicket();
+    if (onRequestFreshTicketRef.current) {
+      const fresh = await onRequestFreshTicketRef.current();
       if (fresh) {
         setTicket(fresh);
       }

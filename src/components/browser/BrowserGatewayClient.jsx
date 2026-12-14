@@ -5,8 +5,7 @@ import Link from "next/link";
 import LiveBrowserWorkspace from "@/components/browser/LiveBrowserWorkspace";
 import SessionSharePanel from "@/components/browser/SessionSharePanel";
 
-const DEFAULT_PORTAL_URL =
-  "https://www.gov.uk/book-driving-test";
+const DEFAULT_PORTAL_URL = "https://www.gov.uk/book-driving-test";
 
 const STATUS_BADGES = {
   PROVISIONING:
@@ -119,40 +118,41 @@ export default function BrowserGatewayClient({
     }
   };
 
-  const handleStopSession = async (sessionId) => {
-    if (!sessionId || stoppingId) return;
-    setStoppingId(sessionId);
-    setErrorMsg("");
+  const handleStopSession = useCallback(
+    async (sessionId) => {
+      if (!sessionId || stoppingId) return;
+      setStoppingId(sessionId);
+      setErrorMsg("");
 
-    try {
-      const res = await fetch(
-        `/api/browser-sessions/${encodeURIComponent(sessionId)}`,
-        { method: "DELETE" },
-      );
-      const data = await res.json();
-      if (!res.ok) {
-        setErrorMsg(data.error || "Failed to stop session.");
-        return;
-      }
+      try {
+        const res = await fetch(
+          `/api/browser-sessions/${encodeURIComponent(sessionId)}`,
+          { method: "DELETE" },
+        );
+        const data = await res.json();
+        if (!res.ok) {
+          setErrorMsg(data.error || "Failed to stop session.");
+          return;
+        }
 
-      if (activeWorkspace?.session?.sessionId === sessionId) {
         setActiveWorkspace((prev) =>
-          prev
+          prev && prev.session?.sessionId === sessionId
             ? {
                 ...prev,
                 session: data.session,
               }
-            : null,
+            : prev,
         );
-      }
 
-      await refreshSessionsList();
-    } catch {
-      setErrorMsg("Network error while stopping session.");
-    } finally {
-      setStoppingId("");
-    }
-  };
+        await refreshSessionsList();
+      } catch {
+        setErrorMsg("Network error while stopping session.");
+      } finally {
+        setStoppingId("");
+      }
+    },
+    [stoppingId, refreshSessionsList],
+  );
 
   const handleRefreshActiveTicket = useCallback(async () => {
     const sid = activeWorkspace?.session?.sessionId;
@@ -178,6 +178,22 @@ export default function BrowserGatewayClient({
     } catch {}
     return null;
   }, [activeWorkspace?.session?.sessionId]);
+
+  const handleWorkspaceSessionStateChange = useCallback((updated) => {
+    setActiveWorkspace((prev) =>
+      prev
+        ? {
+            ...prev,
+            session: { ...prev.session, ...updated },
+          }
+        : null,
+    );
+  }, []);
+
+  const handleBackToSessionsList = useCallback(() => {
+    setActiveWorkspace(null);
+    refreshSessionsList();
+  }, [refreshSessionsList]);
 
   if (!isAuthenticated) {
     return (
@@ -228,20 +244,8 @@ export default function BrowserGatewayClient({
               workerWsUrl={activeWorkspace.workerWsUrl}
               onRequestFreshTicket={handleRefreshActiveTicket}
               onStopSession={handleStopSession}
-              onSessionStateChange={(updated) => {
-                setActiveWorkspace((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        session: { ...prev.session, ...updated },
-                      }
-                    : null,
-                );
-              }}
-              onBackToList={() => {
-                setActiveWorkspace(null);
-                refreshSessionsList();
-              }}
+              onSessionStateChange={handleWorkspaceSessionStateChange}
+              onBackToList={handleBackToSessionsList}
             />
           </div>
 
