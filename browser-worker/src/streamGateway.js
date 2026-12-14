@@ -19,7 +19,8 @@ async function verifyTicket(ticket) {
       role: payload.role,
       displayName: String(payload.name || "Participant").slice(0, 80),
     };
-  } catch {
+  } catch (err) {
+    console.warn(`[WS Ticket Verify Error] ${err.message}`);
     return null;
   }
 }
@@ -40,6 +41,7 @@ export function attachStreamGateway(httpServer, sessionManager) {
   wss.on("connection", async (ws, req) => {
     const origin = req.headers.origin;
     if (!isOriginAllowed(origin)) {
+      console.warn(`[WS Rejected 4008] Origin not allowed: ${origin}`);
       ws.close(4008, "Origin not allowed");
       return;
     }
@@ -49,12 +51,14 @@ export function attachStreamGateway(httpServer, sessionManager) {
       const reqUrl = new URL(req.url || "/", "http://localhost");
       ticket = reqUrl.searchParams.get("ticket") || "";
     } catch {
+      console.warn("[WS Rejected 4001] Malformed stream URL");
       ws.close(4001, "Malformed stream URL");
       return;
     }
 
     const claims = await verifyTicket(ticket);
     if (!claims) {
+      console.warn("[WS Rejected 4001] Invalid or expired stream ticket");
       ws.close(4001, "Invalid or expired stream ticket");
       return;
     }
@@ -66,6 +70,9 @@ export function attachStreamGateway(httpServer, sessionManager) {
     );
 
     if (!attachResult.ok) {
+      console.warn(
+        `[WS Rejected 4004] ${claims.sessionId}: ${attachResult.reason}`,
+      );
       ws.send(
         JSON.stringify({
           type: "error",
@@ -76,6 +83,8 @@ export function attachStreamGateway(httpServer, sessionManager) {
       ws.close(4004, attachResult.reason);
       return;
     }
+
+    console.log(`[WS Connected] ${claims.sessionId} (${claims.role})`);
 
     ws.isAlive = true;
     ws.on("pong", () => {
