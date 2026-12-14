@@ -203,6 +203,7 @@ export class SessionManager {
       lastActivityAt: new Date(),
       screencastActive: false,
       lastFrameBase64: null,
+      inputBusy: false,
       clients: new Map(), // ws -> { participantId, role, displayName }
     };
 
@@ -285,16 +286,19 @@ export class SessionManager {
       } catch {}
 
       if (entry.clients.size > 0) {
-        const frameMsg = JSON.stringify({
-          type: "frame",
-          data: event.data,
-          metadata: event.metadata || null,
-          currentUrl: entry.currentUrl,
-          pageTitle: entry.pageTitle,
-        });
+        let frameMsg = null;
 
         for (const ws of entry.clients.keys()) {
-          if (ws.readyState === 1 && ws.bufferedAmount < 2 * 1024 * 1024) {
+          if (ws.readyState === 1 && ws.bufferedAmount < 128 * 1024) {
+            if (!frameMsg) {
+              frameMsg = JSON.stringify({
+                type: "frame",
+                data: event.data,
+                metadata: event.metadata || null,
+                currentUrl: entry.currentUrl,
+                pageTitle: entry.pageTitle,
+              });
+            }
             ws.send(frameMsg);
           }
         }
@@ -508,7 +512,7 @@ export class SessionManager {
         quality: config.screencastQuality,
         maxWidth: config.viewportWidth,
         maxHeight: config.viewportHeight,
-        everyNthFrame: 1,
+        everyNthFrame: 2,
       });
       entry.screencastActive = true;
     } catch (err) {
@@ -546,10 +550,16 @@ export class SessionManager {
       return;
     }
 
+    if (payload.action === "mousemove" && entry.inputBusy) {
+      return;
+    }
+
     entry.lastActivityAt = new Date();
     if (entry.status !== "RUNNING") {
       entry.status = "RUNNING";
     }
+
+    entry.inputBusy = true;
 
     const clampX = (val) =>
       Math.max(
@@ -633,6 +643,8 @@ export class SessionManager {
       if (!String(err.message).includes("Target closed")) {
         console.debug(`[Session ${sessionId}] Input notice: ${err.message}`);
       }
+    } finally {
+      entry.inputBusy = false;
     }
   }
 

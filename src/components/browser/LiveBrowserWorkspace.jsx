@@ -66,6 +66,52 @@ const PREVENTED_KEYS = new Set([
 
 const TERMINAL_STATES = ["STOPPED", "EXPIRED", "FAILED"];
 
+function computeResponsiveViewport(
+  containerWidth,
+  containerHeight,
+  isFullscreen,
+) {
+  const w = Math.max(320, Math.round(containerWidth || 1280));
+  const h = Math.max(420, Math.round(containerHeight || 800));
+  const screenW =
+    typeof window !== "undefined" ? window.innerWidth : containerWidth;
+
+  // Mobile device (< 640px): native mobile viewport so GOV.UK renders in mobile mode
+  if (screenW < 640) {
+    const targetW = Math.max(360, Math.min(430, w));
+    if (isFullscreen) {
+      const ratio = h / Math.max(1, w);
+      const targetH = Math.max(540, Math.min(920, Math.round(targetW * ratio)));
+      return { width: targetW, height: targetH };
+    }
+    return { width: targetW, height: 520 };
+  }
+
+  // Tablet device (640px - 1023px): responsive tablet viewport
+  if (screenW < 1024) {
+    const targetW = Math.max(640, Math.min(820, w));
+    if (isFullscreen) {
+      const ratio = h / Math.max(1, w);
+      const targetH = Math.max(
+        600,
+        Math.min(1024, Math.round(targetW * ratio)),
+      );
+      return { width: targetW, height: targetH };
+    }
+    return { width: 768, height: 540 };
+  }
+
+  // PC / Desktop (>= 1024px): full PC desktop mode
+  if (isFullscreen) {
+    const targetW = Math.max(1280, Math.min(1366, w));
+    const ratio = h / Math.max(1, w);
+    const targetH = Math.max(760, Math.min(900, Math.round(targetW * ratio)));
+    return { width: targetW, height: targetH };
+  }
+
+  return { width: 1280, height: 800 };
+}
+
 export default function LiveBrowserWorkspace({
   session,
   role = "VIEWER",
@@ -84,12 +130,16 @@ export default function LiveBrowserWorkspace({
   const workspaceRef = useRef(null);
   const canvasContainerRef = useRef(null);
   const canvasRef = useRef(null);
+  const pasteInputRef = useRef(null);
   const wsRef = useRef(null);
   const reconnectTimerRef = useRef(null);
   const clientPingTimerRef = useRef(null);
+  const viewportSyncTimerRef = useRef(null);
   const lastMoveSentRef = useRef(0);
   const manualCloseRef = useRef(false);
   const viewportRef = useRef({ width: 1280, height: 800 });
+  const lastSentViewportRef = useRef({ width: 0, height: 0 });
+  const isFullscreenRef = useRef(false);
   const onRequestFreshTicketRef = useRef(onRequestFreshTicket);
   const onSessionStateChangeRef = useRef(onSessionStateChange);
   const wheelAccumRef = useRef({
@@ -130,10 +180,98 @@ export default function LiveBrowserWorkspace({
   }, [viewport]);
 
   useEffect(() => {
+    isFullscreenRef.current = isFullscreen;
+  }, [isFullscreen]);
+
+  useEffect(() => {
     if (streamTicket) {
       setTicket(streamTicket);
     }
   }, [streamTicket]);
+
+  const sendControlInput = useCallback(
+    (payload) => {
+      if (!hasControl) return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: "input", ...payload }));
+    },
+    [hasControl],
+  );
+
+  // Sync remote browser viewport to match current device (Mobile / Tablet / PC) & Fullscreen state
+  const syncDeviceViewport = useCallback(
+    (force = false) => {
+      if (!hasControl) return;
+      const container = canvasContainerRef.current;
+      const ws = wsRef.current;
+      if (!container || !ws || ws.readyState !== WebSocket.OPEN) return;
+
+      const rect = container.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return;
+
+      const next = computeResponsiveViewport(
+        rect.width,
+        rect.height,
+        isFullscreenRef.current,
+      );
+
+      const prev = lastSentViewportRef.current;
+      if (
+        !force &&
+        Math.abs(next.width - prev.width) < 8 &&
+        Math.abs(next.height - prev.height) < 8
+      ) {
+        return;
+      }
+
+      lastSentViewportRef.current = next;
+      viewportRef.current = next;
+      setViewport(next);
+      sendControlInput({
+        action: "viewport",
+        width: next.width,
+        height: next.height,
+      });
+    },
+    [hasControl, sendControlInput],
+  );
+
+  // Re-sync viewport whenever fullscreen changes or container/window resizes
+  useEffect(() => {
+    if (!hasControl) return;
+
+    const scheduleSync = (delay = 180) => {
+      if (viewportSyncTimerRef.current) {
+        clearTimeout(viewportSyncTimerRef.current);
+      }
+      viewportSyncTimerRef.current = setTimeout(() => {
+        syncDeviceViewport(false);
+      }, delay);
+    };
+
+    scheduleSync(80);
+
+    const container = canvasContainerRef.current;
+    let observer = null;
+    if (container && typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(() => scheduleSync(220));
+      observer.observe(container);
+    }
+
+    const handleResize = () => scheduleSync(220);
+    window.addEventListener("resize", handleResize);
+    window.addEventListener("orientationchange", handleResize);
+
+    return () => {
+      if (viewportSyncTimerRef.current) {
+        clearTimeout(viewportSyncTimerRef.current);
+      }
+      if (observer) observer.disconnect();
+      window.removeEventListener("resize", handleResize);
+      window.removeEventListener("orientationchange", handleResize);
+    };
+  }, [isFullscreen, hasControl, syncDeviceViewport]);
 
   // Sync native browser Fullscreen API state & lock body scroll only while in Full Screen
   useEffect(() => {
@@ -201,10 +339,11 @@ export default function LiveBrowserWorkspace({
     img.onload = () => {
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
-      const { width, height } = viewportRef.current;
-      if (canvas.width !== width || canvas.height !== height) {
-        canvas.width = width;
-        canvas.height = height;
+      const targetW = img.naturalWidth || viewportRef.current.width;
+      const targetH = img.naturalHeight || viewportRef.current.height;
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
       }
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       setHasFirstFrame(true);
@@ -257,6 +396,8 @@ export default function LiveBrowserWorkspace({
       }
       setStreamState("CONNECTED");
       setStatusNotice("");
+      lastSentViewportRef.current = { width: 0, height: 0 };
+      syncDeviceViewport(true);
 
       // Keep ngrok / proxy WebSocket alive when page is idle
       if (clientPingTimerRef.current) {
@@ -295,6 +436,19 @@ export default function LiveBrowserWorkspace({
         if (Array.isArray(msg.participants)) {
           setConnectedParticipants(msg.participants);
         }
+        syncDeviceViewport(true);
+        return;
+      }
+
+      if (
+        msg.type === "viewport" &&
+        msg.viewport?.width &&
+        msg.viewport?.height
+      ) {
+        setViewport({
+          width: msg.viewport.width,
+          height: msg.viewport.height,
+        });
         return;
       }
 
@@ -414,19 +568,16 @@ export default function LiveBrowserWorkspace({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session?.sessionId, workerWsUrl, ticket, reconnectAttempt, renderFrame]);
+  }, [
+    session?.sessionId,
+    workerWsUrl,
+    ticket,
+    reconnectAttempt,
+    renderFrame,
+    syncDeviceViewport,
+  ]);
 
-  const sendControlInput = useCallback(
-    (payload) => {
-      if (!hasControl) return;
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      ws.send(JSON.stringify({ type: "input", ...payload }));
-    },
-    [hasControl],
-  );
-
-  // Map CSS mouse coordinates onto exact 1280x800 Chromium viewport coordinates
+  // Map CSS mouse/touch coordinates onto exact Chromium viewport coordinates
   const mapCanvasCoords = useCallback(
     (clientX, clientY) => {
       const canvas = canvasRef.current;
@@ -456,10 +607,10 @@ export default function LiveBrowserWorkspace({
     [viewport.height, viewport.width],
   );
 
-  // Enable smooth inner wheel & touch scrolling when Full Screen mode is active
+  // Enable smooth inner wheel, touch tap, and touch scrolling across mobile, tablet, and desktop
   useEffect(() => {
     const container = canvasContainerRef.current;
-    if (!container || !hasControl || !isFullscreen) return;
+    if (!container || !hasControl) return;
 
     const flushWheel = () => {
       const acc = wheelAccumRef.current;
@@ -479,6 +630,7 @@ export default function LiveBrowserWorkspace({
     };
 
     const handleNativeWheel = (e) => {
+      if (!isFullscreenRef.current) return;
       e.preventDefault();
       e.stopPropagation();
 
@@ -496,26 +648,40 @@ export default function LiveBrowserWorkspace({
       }
     };
 
-    let lastTouch = null;
+    let touchState = null;
 
     const handleTouchStart = (e) => {
       if (e.touches.length === 1) {
-        lastTouch = {
-          clientX: e.touches[0].clientX,
-          clientY: e.touches[0].clientY,
+        const t = e.touches[0];
+        touchState = {
+          startX: t.clientX,
+          startY: t.clientY,
+          lastX: t.clientX,
+          lastY: t.clientY,
+          moved: false,
         };
       }
     };
 
     const handleTouchMove = (e) => {
-      if (e.touches.length !== 1 || !lastTouch) return;
+      if (e.touches.length !== 1 || !touchState) return;
+      const touch = e.touches[0];
+      const totalDx = Math.abs(touch.clientX - touchState.startX);
+      const totalDy = Math.abs(touch.clientY - touchState.startY);
+
+      if (totalDx > 6 || totalDy > 6) {
+        touchState.moved = true;
+      }
+
+      if (!touchState.moved) return;
+
       e.preventDefault();
       e.stopPropagation();
 
-      const touch = e.touches[0];
-      const deltaX = (lastTouch.clientX - touch.clientX) * 1.5;
-      const deltaY = (lastTouch.clientY - touch.clientY) * 1.5;
-      lastTouch = { clientX: touch.clientX, clientY: touch.clientY };
+      const deltaX = (touchState.lastX - touch.clientX) * 1.4;
+      const deltaY = (touchState.lastY - touch.clientY) * 1.4;
+      touchState.lastX = touch.clientX;
+      touchState.lastY = touch.clientY;
 
       const { x, y } = mapCanvasCoords(touch.clientX, touch.clientY);
       const acc = wheelAccumRef.current;
@@ -530,7 +696,12 @@ export default function LiveBrowserWorkspace({
     };
 
     const handleTouchEnd = () => {
-      lastTouch = null;
+      if (touchState && !touchState.moved) {
+        const { x, y } = mapCanvasCoords(touchState.startX, touchState.startY);
+        sendControlInput({ action: "mousedown", x, y, button: "left" });
+        sendControlInput({ action: "mouseup", x, y, button: "left" });
+      }
+      touchState = null;
     };
 
     container.addEventListener("wheel", handleNativeWheel, { passive: false });
@@ -552,7 +723,7 @@ export default function LiveBrowserWorkspace({
         wheelAccumRef.current.rafId = null;
       }
     };
-  }, [isFullscreen, hasControl, mapCanvasCoords, sendControlInput]);
+  }, [hasControl, mapCanvasCoords, sendControlInput]);
 
   const mapButtonName = (buttonCode) => {
     if (buttonCode === 2) return "right";
@@ -563,7 +734,7 @@ export default function LiveBrowserWorkspace({
   const handleMouseMove = (e) => {
     if (!hasControl) return;
     const now = performance.now();
-    if (now - lastMoveSentRef.current < 33) return;
+    if (now - lastMoveSentRef.current < 120) return;
     lastMoveSentRef.current = now;
     const { x, y } = mapCanvasCoords(e.clientX, e.clientY);
     sendControlInput({ action: "mousemove", x, y });
@@ -637,45 +808,61 @@ export default function LiveBrowserWorkspace({
   const isTerminal = ["EXPIRED", "STOPPED", "REVOKED", "FAILED"].includes(
     streamState,
   );
+  const deviceModeLabel =
+    viewport.width < 640
+      ? `Mobile (${viewport.width}×${viewport.height})`
+      : viewport.width < 1024
+        ? `Tablet (${viewport.width}×${viewport.height})`
+        : `PC (${viewport.width}×${viewport.height})`;
 
   return (
     <div
       ref={workspaceRef}
       className={
         isFullscreen
-          ? "fixed inset-0 z-50 flex flex-col bg-[#0B1410] overflow-hidden"
+          ? "fixed inset-0 z-50 h-[100dvh] w-screen flex flex-col bg-[#0B1410] overflow-hidden"
           : "rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-card)] shadow-sm overflow-hidden"
       }
     >
       {/* Top Role & Status Header */}
       <div
-        className={`px-4 sm:px-5 py-3 border-b flex flex-wrap items-center justify-between gap-3 shrink-0 ${
+        className={`px-3 sm:px-5 py-2.5 sm:py-3 border-b flex flex-wrap items-center justify-between gap-2 shrink-0 ${
           isFullscreen
             ? "bg-[#111E18] border-white/10 text-white"
             : "bg-[var(--bg-card-muted)] border-[var(--border-soft)]"
         }`}
       >
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           {!isFullscreen && onBackToList && (
             <button
               type="button"
               onClick={onBackToList}
-              className="px-3 py-1.5 rounded-lg text-xs font-medium border border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-main)] hover:border-[var(--accent)] transition cursor-pointer"
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-main)] hover:border-[var(--accent)] transition cursor-pointer"
             >
               ← All Sessions
             </button>
           )}
 
           <span
-            className={`inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-medium border ${badgeStyle.badge}`}
+            className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium border ${badgeStyle.badge}`}
           >
             <span className={`w-2 h-2 rounded-full ${badgeStyle.dot}`} />
             {badgeStyle.label}
           </span>
 
+          <span
+            className={`hidden sm:inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-mono border ${
+              isFullscreen
+                ? "bg-white/8 text-white/80 border-white/15"
+                : "bg-[var(--bg-card)] text-[var(--text-muted)] border-[var(--border-soft)]"
+            }`}
+          >
+            {deviceModeLabel}
+          </span>
+
           {isOwner ? (
             <span
-              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border ${
+              className={`hidden md:inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border ${
                 isFullscreen
                   ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/25"
                   : "bg-[var(--accent-tint)] text-[var(--accent-tint-text)] border-[var(--accent)]/20"
@@ -685,7 +872,7 @@ export default function LiveBrowserWorkspace({
             </span>
           ) : hasControl ? (
             <span
-              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border ${
+              className={`hidden md:inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border ${
                 isFullscreen
                   ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/25"
                   : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/25"
@@ -700,9 +887,9 @@ export default function LiveBrowserWorkspace({
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2">
           <span
-            className={`text-xs hidden sm:inline ${
+            className={`text-xs hidden lg:inline ${
               isFullscreen ? "text-white/70" : "text-[var(--text-muted)]"
             }`}
           >
@@ -714,7 +901,7 @@ export default function LiveBrowserWorkspace({
           <button
             type="button"
             onClick={toggleFullscreen}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
               isFullscreen
                 ? "bg-white/12 hover:bg-white/20 text-white border border-white/20"
                 : "bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white shadow-xs"
@@ -761,7 +948,7 @@ export default function LiveBrowserWorkspace({
             <button
               type="button"
               onClick={handleManualReconnect}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
                 isFullscreen
                   ? "border-white/15 bg-white/8 text-white hover:bg-white/15"
                   : "border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-main)] hover:border-[var(--accent)]"
@@ -776,9 +963,9 @@ export default function LiveBrowserWorkspace({
               type="button"
               onClick={handleStopClick}
               disabled={stopping}
-              className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 transition cursor-pointer"
+              className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 transition cursor-pointer"
             >
-              {stopping ? "Stopping..." : "Stop Session"}
+              {stopping ? "Stopping..." : "Stop"}
             </button>
           )}
         </div>
@@ -786,14 +973,14 @@ export default function LiveBrowserWorkspace({
 
       {/* Browser Address & Navigation Toolbar */}
       <div
-        className={`px-4 py-2 border-b flex flex-wrap items-center gap-2 shrink-0 ${
+        className={`px-3 sm:px-4 py-2 border-b flex items-center gap-2 shrink-0 ${
           isFullscreen
             ? "bg-[#0E1914] border-white/10 text-white"
             : "bg-[var(--bg-page)] border-[var(--border-soft)]"
         }`}
       >
         {hasControl && (
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               title="Back"
@@ -801,7 +988,7 @@ export default function LiveBrowserWorkspace({
               onClick={() =>
                 sendControlInput({ action: "nav", command: "back" })
               }
-              className={`w-8 h-8 rounded-lg border text-xs font-semibold disabled:opacity-40 transition cursor-pointer ${
+              className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg border text-xs font-semibold disabled:opacity-40 transition cursor-pointer ${
                 isFullscreen
                   ? "border-white/15 bg-white/8 text-white hover:bg-white/15"
                   : "border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-main)] hover:border-[var(--accent)]"
@@ -816,7 +1003,7 @@ export default function LiveBrowserWorkspace({
               onClick={() =>
                 sendControlInput({ action: "nav", command: "forward" })
               }
-              className={`w-8 h-8 rounded-lg border text-xs font-semibold disabled:opacity-40 transition cursor-pointer ${
+              className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg border text-xs font-semibold disabled:opacity-40 transition cursor-pointer ${
                 isFullscreen
                   ? "border-white/15 bg-white/8 text-white hover:bg-white/15"
                   : "border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-main)] hover:border-[var(--accent)]"
@@ -831,7 +1018,7 @@ export default function LiveBrowserWorkspace({
               onClick={() =>
                 sendControlInput({ action: "nav", command: "reload" })
               }
-              className={`w-8 h-8 rounded-lg border text-xs font-semibold disabled:opacity-40 transition cursor-pointer ${
+              className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg border text-xs font-semibold disabled:opacity-40 transition cursor-pointer ${
                 isFullscreen
                   ? "border-white/15 bg-white/8 text-white hover:bg-white/15"
                   : "border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-main)] hover:border-[var(--accent)]"
@@ -843,7 +1030,7 @@ export default function LiveBrowserWorkspace({
         )}
 
         <div
-          className={`flex-1 min-w-[200px] px-3 py-1.5 rounded-lg border flex items-center gap-2 text-xs ${
+          className={`flex-1 min-w-0 px-2.5 sm:px-3 py-1.5 rounded-lg border flex items-center gap-2 text-xs ${
             isFullscreen
               ? "border-white/15 bg-black/40 text-white"
               : "border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-main)]"
@@ -880,7 +1067,9 @@ export default function LiveBrowserWorkspace({
       <div
         ref={canvasContainerRef}
         className={`group relative bg-[#0B1410] flex items-center justify-center overflow-hidden select-none ${
-          isFullscreen ? "flex-1 w-full min-h-0" : "w-full aspect-[16/10]"
+          isFullscreen
+            ? "flex-1 w-full min-h-0"
+            : "w-full aspect-[3/4] sm:aspect-[4/3] lg:aspect-[16/10]"
         }`}
       >
         <canvas
@@ -906,7 +1095,7 @@ export default function LiveBrowserWorkspace({
           <button
             type="button"
             onClick={toggleFullscreen}
-            className="opacity-0 group-hover:opacity-100 focus:opacity-100 absolute bottom-3 right-3 px-3.5 py-2 rounded-xl bg-black/80 hover:bg-black text-white text-xs font-semibold border border-white/20 shadow-lg backdrop-blur-md transition-opacity cursor-pointer flex items-center gap-1.5"
+            className="sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 absolute bottom-3 right-3 px-3.5 py-2 rounded-xl bg-black/80 hover:bg-black text-white text-xs font-semibold border border-white/20 shadow-lg backdrop-blur-md transition-opacity cursor-pointer flex items-center gap-1.5"
           >
             <svg
               className="w-3.5 h-3.5"
@@ -921,7 +1110,7 @@ export default function LiveBrowserWorkspace({
                 d="M3.75 3.75v4.5m0-4.5h4.5m-4.5 0L9 9M3.75 20.25v-4.5m0 4.5h4.5m-4.5 0L9 15M20.25 3.75h-4.5m4.5 0v4.5m0-4.5L15 9m5.25 11.25h-4.5m4.5 0v-4.5m0 4.5L15 15"
               />
             </svg>
-            <span>Open Full Screen to Scroll & Browse</span>
+            <span>Open Full Screen</span>
           </button>
         )}
 
@@ -971,15 +1160,15 @@ export default function LiveBrowserWorkspace({
         )}
       </div>
 
-      {/* Interactive Paste Helper & Persistence Footer */}
+      {/* Interactive Paste & Mobile Keyboard Helper Footer */}
       <div
-        className={`px-4 py-2.5 border-t flex flex-wrap items-center justify-between gap-3 shrink-0 ${
+        className={`px-3 sm:px-4 py-2 border-t flex flex-wrap items-center justify-between gap-2 shrink-0 ${
           isFullscreen
             ? "bg-[#111E18] border-white/10 text-white/75"
             : "bg-[var(--bg-card-muted)] border-[var(--border-soft)] text-[var(--text-muted)]"
         }`}
       >
-        <p className="text-xs">
+        <p className="text-xs hidden sm:block">
           {hasControl
             ? isFullscreen
               ? "Full Screen active — click, type, scroll, and fill forms directly inside the remote browser."
@@ -993,12 +1182,13 @@ export default function LiveBrowserWorkspace({
             className="flex items-center gap-2 w-full sm:w-auto"
           >
             <input
+              ref={pasteInputRef}
               type="text"
               value={pasteText}
               onChange={(e) => setPasteText(e.target.value)}
-              placeholder="Paste text into active field..."
+              placeholder="Type or paste text into active field..."
               maxLength={300}
-              className={`px-3 py-1.5 rounded-lg text-xs border focus:outline-none min-w-[210px] ${
+              className={`flex-1 sm:flex-initial px-3 py-1.5 rounded-lg text-xs border focus:outline-none sm:min-w-[210px] ${
                 isFullscreen
                   ? "border-white/15 bg-black/40 text-white placeholder:text-white/40 focus:border-emerald-400"
                   : "border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-main)] focus:border-[var(--accent)]"
@@ -1007,9 +1197,9 @@ export default function LiveBrowserWorkspace({
             <button
               type="submit"
               disabled={!pasteText || streamState !== "CONNECTED"}
-              className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-40 transition cursor-pointer"
+              className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-40 transition cursor-pointer shrink-0"
             >
-              Send Text
+              Send
             </button>
           </form>
         )}
