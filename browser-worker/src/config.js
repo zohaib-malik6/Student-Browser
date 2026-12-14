@@ -29,8 +29,11 @@ export const config = {
     .filter(Boolean),
   defaultTargetUrl:
     process.env.DEFAULT_TARGET_URL ||
-    'https://www.gov.uk/government/organisations/driver-and-vehicle-standards-agency',
-  allowedDomains: (process.env.ALLOWED_BROWSER_DOMAINS || 'gov.uk')
+    'https://www.gov.uk/book-driving-test',
+  allowedDomains: (
+    process.env.ALLOWED_BROWSER_DOMAINS ||
+    'gov.uk,driverpracticaltest.dvsa.gov.uk'
+  )
     .split(',')
     .map((d) => d.trim().toLowerCase())
     .filter(Boolean),
@@ -44,11 +47,11 @@ export const config = {
     process.env.HEARTBEAT_INTERVAL_MS,
     15_000
   ),
-  viewportWidth: parsePositiveInt(process.env.VIEWPORT_WIDTH, 1280),
-  viewportHeight: parsePositiveInt(process.env.VIEWPORT_HEIGHT, 800),
+  viewportWidth: parsePositiveInt(process.env.VIEWPORT_WIDTH, 1024),
+  viewportHeight: parsePositiveInt(process.env.VIEWPORT_HEIGHT, 640),
   screencastQuality: Math.min(
     90,
-    Math.max(35, parsePositiveInt(process.env.SCREENCAST_QUALITY, 70))
+    Math.max(30, parsePositiveInt(process.env.SCREENCAST_QUALITY, 45))
   ),
 };
 

@@ -328,8 +328,9 @@ export default function BrowserGatewayClient({
 
           <button
             type="submit"
+            onClick={handleCreateSession}
             disabled={creating}
-            className="px-6 py-2.5 rounded-xl text-xs font-semibold bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 shrink-0 transition"
+            className="px-6 py-2.5 rounded-xl text-xs font-semibold bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 shrink-0 transition cursor-pointer"
           >
             {creating
               ? "Launching Isolated Browser..."
@@ -353,7 +354,7 @@ export default function BrowserGatewayClient({
           <button
             type="button"
             onClick={refreshSessionsList}
-            className="text-xs font-medium text-[var(--accent)] hover:underline"
+            className="text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
           >
             Refresh Status
           </button>
@@ -419,7 +420,7 @@ export default function BrowserGatewayClient({
                       type="button"
                       disabled={openingId === item.sessionId}
                       onClick={() => handleOpenSession(item.sessionId)}
-                      className="flex-1 px-4 py-2 rounded-xl text-xs font-semibold bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 transition"
+                      className="flex-1 px-4 py-2 rounded-xl text-xs font-semibold bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 transition cursor-pointer"
                     >
                       {openingId === item.sessionId
                         ? "Attaching..."
@@ -430,7 +431,7 @@ export default function BrowserGatewayClient({
                       type="button"
                       disabled={stoppingId === item.sessionId}
                       onClick={() => handleStopSession(item.sessionId)}
-                      className="px-3.5 py-2 rounded-xl text-xs font-semibold border border-rose-500/30 text-rose-700 dark:text-rose-300 hover:bg-rose-500/10 disabled:opacity-50 transition"
+                      className="px-3.5 py-2 rounded-xl text-xs font-semibold border border-rose-500/30 text-rose-700 dark:text-rose-300 hover:bg-rose-500/10 disabled:opacity-50 transition cursor-pointer"
                     >
                       {stoppingId === item.sessionId ? "..." : "Stop"}
                     </button>

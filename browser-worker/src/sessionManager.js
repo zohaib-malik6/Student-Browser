@@ -56,6 +56,13 @@ export class SessionManager {
           "--disable-setuid-sandbox",
           "--disable-dev-shm-usage",
           "--disable-gpu",
+          "--disable-software-rasterizer",
+          "--disable-extensions",
+          "--disable-background-networking",
+          "--disable-sync",
+          "--metrics-recording-only",
+          "--disable-default-apps",
+          "--mute-audio",
           "--disable-background-timer-throttling",
           "--disable-backgrounding-occluded-windows",
           "--disable-renderer-backgrounding",
@@ -167,13 +174,13 @@ export class SessionManager {
 
     const browser = await this.ensureBrowser();
 
-    // Isolated BrowserContext: separate cookies, localStorage, sessionStorage, cache
     const context = await browser.newContext({
       viewport: {
         width: config.viewportWidth,
         height: config.viewportHeight,
       },
       deviceScaleFactor: 1,
+      reducedMotion: "reduce",
       locale: "en-GB",
       timezoneId: "Europe/London",
       userAgent:
@@ -192,6 +199,8 @@ export class SessionManager {
       context,
       page,
       cdp,
+      viewportWidth: config.viewportWidth,
+      viewportHeight: config.viewportHeight,
       status: "RUNNING",
       browserStatus: "READY",
       targetUrl: resolvedUrl,
@@ -203,13 +212,12 @@ export class SessionManager {
       lastActivityAt: new Date(),
       screencastActive: false,
       lastFrameBase64: null,
-      inputBusy: false,
-      clients: new Map(), // ws -> { participantId, role, displayName }
+      moveBusy: false,
+      clients: new Map(),
     };
 
     this.sessions.set(sessionId, entry);
 
-    // Handle target="_blank" popups inside the same streamed tab if allowed
     context.on("page", async (popup) => {
       try {
         await popup
@@ -289,7 +297,7 @@ export class SessionManager {
         let frameMsg = null;
 
         for (const ws of entry.clients.keys()) {
-          if (ws.readyState === 1 && ws.bufferedAmount < 128 * 1024) {
+          if (ws.readyState === 1 && ws.bufferedAmount < 96 * 1024) {
             if (!frameMsg) {
               frameMsg = JSON.stringify({
                 type: "frame",
@@ -376,7 +384,6 @@ export class SessionManager {
       };
     }
 
-    // Ensure only one active socket per participantId
     for (const [existingWs, meta] of entry.clients.entries()) {
       if (
         meta.participantId === clientInfo.participantId &&
@@ -397,7 +404,6 @@ export class SessionManager {
 
     await this.ensureScreencastRunning(entry);
 
-    // Send immediate welcome state + cached/fresh frame so screen paints right away
     ws.send(
       JSON.stringify({
         type: "connected",
@@ -409,8 +415,8 @@ export class SessionManager {
         currentUrl: entry.currentUrl,
         pageTitle: entry.pageTitle,
         viewport: {
-          width: config.viewportWidth,
-          height: config.viewportHeight,
+          width: entry.viewportWidth,
+          height: entry.viewportHeight,
         },
         participants: this.listConnectedParticipants(entry),
       }),
@@ -457,7 +463,6 @@ export class SessionManager {
 
     entry.clients.delete(ws);
 
-    // IMPORTANT: Keep BrowserContext and Page alive! Only pause screencast frames.
     if (entry.clients.size === 0) {
       await this.pauseScreencast(entry);
       if (entry.status === "RUNNING") {
@@ -510,9 +515,9 @@ export class SessionManager {
       await entry.cdp.send("Page.startScreencast", {
         format: "jpeg",
         quality: config.screencastQuality,
-        maxWidth: config.viewportWidth,
-        maxHeight: config.viewportHeight,
-        everyNthFrame: 2,
+        maxWidth: entry.viewportWidth,
+        maxHeight: entry.viewportHeight,
+        everyNthFrame: 3,
       });
       entry.screencastActive = true;
     } catch (err) {
@@ -550,7 +555,7 @@ export class SessionManager {
       return;
     }
 
-    if (payload.action === "mousemove" && entry.inputBusy) {
+    if (payload.action === "mousemove" && entry.moveBusy) {
       return;
     }
 
@@ -559,23 +564,51 @@ export class SessionManager {
       entry.status = "RUNNING";
     }
 
-    entry.inputBusy = true;
-
     const clampX = (val) =>
       Math.max(
         0,
-        Math.min(config.viewportWidth - 1, Math.round(Number(val) || 0)),
+        Math.min(entry.viewportWidth - 1, Math.round(Number(val) || 0)),
       );
     const clampY = (val) =>
       Math.max(
         0,
-        Math.min(config.viewportHeight - 1, Math.round(Number(val) || 0)),
+        Math.min(entry.viewportHeight - 1, Math.round(Number(val) || 0)),
       );
 
     try {
       switch (payload.action) {
+        case "viewport": {
+          const nextW = Math.max(
+            360,
+            Math.min(1440, Math.round(Number(payload.width) || 1280)),
+          );
+          const nextH = Math.max(
+            480,
+            Math.min(1080, Math.round(Number(payload.height) || 800)),
+          );
+          if (nextW === entry.viewportWidth && nextH === entry.viewportHeight) {
+            break;
+          }
+          entry.viewportWidth = nextW;
+          entry.viewportHeight = nextH;
+          await entry.page.setViewportSize({ width: nextW, height: nextH });
+          if (entry.screencastActive) {
+            await this.pauseScreencast(entry);
+            await this.ensureScreencastRunning(entry);
+          }
+          this.broadcastControl(entry, {
+            type: "viewport",
+            viewport: { width: nextW, height: nextH },
+          });
+          break;
+        }
         case "mousemove": {
-          await entry.page.mouse.move(clampX(payload.x), clampY(payload.y));
+          entry.moveBusy = true;
+          try {
+            await entry.page.mouse.move(clampX(payload.x), clampY(payload.y));
+          } finally {
+            entry.moveBusy = false;
+          }
           break;
         }
         case "mousedown": {
@@ -595,7 +628,6 @@ export class SessionManager {
           break;
         }
         case "wheel": {
-          await entry.page.mouse.move(clampX(payload.x), clampY(payload.y));
           const dx = Math.max(
             -1200,
             Math.min(1200, Number(payload.deltaX) || 0),
@@ -639,12 +671,9 @@ export class SessionManager {
           break;
       }
     } catch (err) {
-      // Ignore transient input errors during page transitions
       if (!String(err.message).includes("Target closed")) {
         console.debug(`[Session ${sessionId}] Input notice: ${err.message}`);
       }
-    } finally {
-      entry.inputBusy = false;
     }
   }
 
