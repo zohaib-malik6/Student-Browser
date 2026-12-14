@@ -65,6 +65,7 @@ const PREVENTED_KEYS = new Set([
 ]);
 
 const TERMINAL_STATES = ["STOPPED", "EXPIRED", "FAILED"];
+const STREAM_TERMINAL_STATES = ["EXPIRED", "STOPPED", "REVOKED", "FAILED"];
 
 function computeResponsiveViewport(
   containerWidth,
@@ -140,6 +141,7 @@ export default function LiveBrowserWorkspace({
   const viewportRef = useRef({ width: 1280, height: 800 });
   const lastSentViewportRef = useRef({ width: 0, height: 0 });
   const isFullscreenRef = useRef(false);
+  const streamStateRef = useRef("CONNECTING");
   const onRequestFreshTicketRef = useRef(onRequestFreshTicket);
   const onSessionStateChangeRef = useRef(onSessionStateChange);
   const wheelAccumRef = useRef({
@@ -153,7 +155,9 @@ export default function LiveBrowserWorkspace({
   const [ticket, setTicket] = useState(streamTicket || "");
   const [streamState, setStreamState] = useState("CONNECTING");
   const [currentUrl, setCurrentUrl] = useState(
-    session?.currentUrl || session?.targetUrl || "https://www.gov.uk/",
+    session?.currentUrl ||
+      session?.targetUrl ||
+      "https://www.gov.uk/book-driving-test",
   );
   const [pageTitle, setPageTitle] = useState(
     session?.pageTitle || "GOV.UK — Authorised Portal",
@@ -182,6 +186,10 @@ export default function LiveBrowserWorkspace({
   useEffect(() => {
     isFullscreenRef.current = isFullscreen;
   }, [isFullscreen]);
+
+  useEffect(() => {
+    streamStateRef.current = streamState;
+  }, [streamState]);
 
   useEffect(() => {
     if (streamTicket) {
@@ -607,7 +615,7 @@ export default function LiveBrowserWorkspace({
     [viewport.height, viewport.width],
   );
 
-  // Enable smooth inner wheel, touch tap, and touch scrolling across mobile, tablet, and desktop
+  // Lock outer page scroll and forward wheel/touch scrolling directly to remote browser whenever pointer is inside
   useEffect(() => {
     const container = canvasContainerRef.current;
     if (!container || !hasControl) return;
@@ -630,7 +638,9 @@ export default function LiveBrowserWorkspace({
     };
 
     const handleNativeWheel = (e) => {
-      if (!isFullscreenRef.current) return;
+      if (STREAM_TERMINAL_STATES.includes(streamStateRef.current)) return;
+
+      // Always trap wheel inside the remote browser window so the outer page never scrolls
       e.preventDefault();
       e.stopPropagation();
 
@@ -651,6 +661,7 @@ export default function LiveBrowserWorkspace({
     let touchState = null;
 
     const handleTouchStart = (e) => {
+      if (STREAM_TERMINAL_STATES.includes(streamStateRef.current)) return;
       if (e.touches.length === 1) {
         const t = e.touches[0];
         touchState = {
@@ -664,6 +675,7 @@ export default function LiveBrowserWorkspace({
     };
 
     const handleTouchMove = (e) => {
+      if (STREAM_TERMINAL_STATES.includes(streamStateRef.current)) return;
       if (e.touches.length !== 1 || !touchState) return;
       const touch = e.touches[0];
       const totalDx = Math.abs(touch.clientX - touchState.startX);
@@ -805,9 +817,7 @@ export default function LiveBrowserWorkspace({
   };
 
   const badgeStyle = STATUS_STYLES[streamState] || STATUS_STYLES.DISCONNECTED;
-  const isTerminal = ["EXPIRED", "STOPPED", "REVOKED", "FAILED"].includes(
-    streamState,
-  );
+  const isTerminal = STREAM_TERMINAL_STATES.includes(streamState);
   const deviceModeLabel =
     viewport.width < 640
       ? `Mobile (${viewport.width}×${viewport.height})`
@@ -1063,10 +1073,10 @@ export default function LiveBrowserWorkspace({
         </div>
       )}
 
-      {/* Main Live Viewport Canvas */}
+      {/* Main Live Viewport Canvas (overscroll-contain locks outer page scroll when pointer is inside) */}
       <div
         ref={canvasContainerRef}
-        className={`group relative bg-[#0B1410] flex items-center justify-center overflow-hidden select-none ${
+        className={`group relative bg-[#0B1410] flex items-center justify-center overflow-hidden overscroll-contain select-none ${
           isFullscreen
             ? "flex-1 w-full min-h-0"
             : "w-full aspect-[3/4] sm:aspect-[4/3] lg:aspect-[16/10]"
@@ -1172,7 +1182,7 @@ export default function LiveBrowserWorkspace({
           {hasControl
             ? isFullscreen
               ? "Full Screen active — click, type, scroll, and fill forms directly inside the remote browser."
-              : "Click Full Screen for full-viewport scrolling & browsing, or click inside the screen to type."
+              : "Hover or swipe inside the screen to scroll, click, and type directly — or open Full Screen."
             : "You are watching a live read-only view."}
         </p>
 
