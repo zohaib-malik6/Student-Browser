@@ -31,7 +31,9 @@ async function StudentLayoutContent({ children }) {
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--bg-page)] text-[var(--text-main)]">
-      <Navbar hasActiveSession={hasActiveSession} user={authUser} />
+      <div data-student-navbar="true">
+        <Navbar hasActiveSession={hasActiveSession} user={authUser} />
+      </div>
       <main className="flex-1">{children}</main>
       <Footer />
       <ChatWidget />

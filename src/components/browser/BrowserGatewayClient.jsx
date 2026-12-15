@@ -38,6 +38,20 @@ export default function BrowserGatewayClient({
   const [errorMsg, setErrorMsg] = useState("");
   const [targetUrl, setTargetUrl] = useState(DEFAULT_PORTAL_URL);
 
+  const hasActiveWorkspace = Boolean(activeWorkspace?.session);
+
+  useEffect(() => {
+    if (hasActiveWorkspace) {
+      document.body.classList.add("hide-student-navbar");
+    } else {
+      document.body.classList.remove("hide-student-navbar");
+    }
+
+    return () => {
+      document.body.classList.remove("hide-student-navbar");
+    };
+  }, [hasActiveWorkspace]);
+
   const refreshSessionsList = useCallback(async () => {
     if (!isAuthenticated) return;
     try {
@@ -461,7 +475,7 @@ export default function BrowserGatewayClient({
                     <span className="font-mono text-[var(--text-main)]">
                       {item.sessionId}
                     </span>
-                    <span className="text-[var(--text-muted)] ml-2 truncate">
+                    <span className="text-[11px] text-[var(--text-muted)] ml-2 truncate">
                       {item.statusReason || item.currentUrl}
                     </span>
                   </div>

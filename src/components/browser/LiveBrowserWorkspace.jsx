@@ -77,7 +77,6 @@ function computeResponsiveViewport(
   const screenW =
     typeof window !== "undefined" ? window.innerWidth : containerWidth;
 
-  // Mobile device (< 640px): native mobile viewport so GOV.UK renders in mobile mode
   if (screenW < 640) {
     const targetW = Math.max(360, Math.min(430, w));
     if (isFullscreen) {
@@ -85,10 +84,9 @@ function computeResponsiveViewport(
       const targetH = Math.max(540, Math.min(920, Math.round(targetW * ratio)));
       return { width: targetW, height: targetH };
     }
-    return { width: targetW, height: 520 };
+    return { width: targetW, height: 844 };
   }
 
-  // Tablet device (640px - 1023px): responsive tablet viewport
   if (screenW < 1024) {
     const targetW = Math.max(640, Math.min(820, w));
     if (isFullscreen) {
@@ -102,7 +100,6 @@ function computeResponsiveViewport(
     return { width: 768, height: 540 };
   }
 
-  // PC / Desktop (>= 1024px): full PC desktop mode
   if (isFullscreen) {
     const targetW = Math.max(1280, Math.min(1366, w));
     const ratio = h / Math.max(1, w);
@@ -111,6 +108,14 @@ function computeResponsiveViewport(
   }
 
   return { width: 1280, height: 800 };
+}
+
+function getDisplayHost(url) {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "www.gov.uk";
+  }
 }
 
 export default function LiveBrowserWorkspace({
@@ -131,11 +136,15 @@ export default function LiveBrowserWorkspace({
   const workspaceRef = useRef(null);
   const canvasContainerRef = useRef(null);
   const canvasRef = useRef(null);
+  const imgRef = useRef(null);
+  const frameBusyRef = useRef(false);
+  const lastFrameBase64Ref = useRef("");
   const pasteInputRef = useRef(null);
   const wsRef = useRef(null);
   const reconnectTimerRef = useRef(null);
   const clientPingTimerRef = useRef(null);
   const viewportSyncTimerRef = useRef(null);
+  const loadingFallbackTimerRef = useRef(null);
   const lastMoveSentRef = useRef(0);
   const manualCloseRef = useRef(false);
   const viewportRef = useRef({ width: 1280, height: 800 });
@@ -160,8 +169,10 @@ export default function LiveBrowserWorkspace({
       "https://www.gov.uk/book-driving-test",
   );
   const [pageTitle, setPageTitle] = useState(
-    session?.pageTitle || "GOV.UK — Authorised Portal",
+    session?.pageTitle || "Book your driving test - GOV.UK",
   );
+  const [isPageLoading, setIsPageLoading] = useState(false);
+  const [loadingProgress, setLoadingProgress] = useState(0);
   const [statusNotice, setStatusNotice] = useState("");
   const [viewport, setViewport] = useState({ width: 1280, height: 800 });
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
@@ -197,6 +208,52 @@ export default function LiveBrowserWorkspace({
     }
   }, [streamTicket]);
 
+  useEffect(() => {
+    if (!isPageLoading) {
+      setLoadingProgress(100);
+      const hideTimer = setTimeout(() => setLoadingProgress(0), 260);
+      return () => clearTimeout(hideTimer);
+    }
+
+    setLoadingProgress(18);
+    const step1 = setTimeout(() => setLoadingProgress(48), 180);
+    const step2 = setTimeout(() => setLoadingProgress(74), 650);
+    const step3 = setTimeout(() => setLoadingProgress(88), 1600);
+
+    return () => {
+      clearTimeout(step1);
+      clearTimeout(step2);
+      clearTimeout(step3);
+    };
+  }, [isPageLoading]);
+
+  const startVisualPageLoading = useCallback((nextUrl) => {
+    setIsPageLoading(true);
+    if (nextUrl) setCurrentUrl(nextUrl);
+    if (loadingFallbackTimerRef.current) {
+      clearTimeout(loadingFallbackTimerRef.current);
+    }
+    loadingFallbackTimerRef.current = setTimeout(() => {
+      setIsPageLoading(false);
+    }, 12000);
+  }, []);
+
+  const stopVisualPageLoading = useCallback(() => {
+    if (loadingFallbackTimerRef.current) {
+      clearTimeout(loadingFallbackTimerRef.current);
+      loadingFallbackTimerRef.current = null;
+    }
+    setIsPageLoading(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (loadingFallbackTimerRef.current) {
+        clearTimeout(loadingFallbackTimerRef.current);
+      }
+    };
+  }, []);
+
   const sendControlInput = useCallback(
     (payload) => {
       if (!hasControl) return;
@@ -207,7 +264,6 @@ export default function LiveBrowserWorkspace({
     [hasControl],
   );
 
-  // Sync remote browser viewport to match current device (Mobile / Tablet / PC) & Fullscreen state
   const syncDeviceViewport = useCallback(
     (force = false) => {
       if (!hasControl) return;
@@ -245,7 +301,6 @@ export default function LiveBrowserWorkspace({
     [hasControl, sendControlInput],
   );
 
-  // Re-sync viewport whenever fullscreen changes or container/window resizes
   useEffect(() => {
     if (!hasControl) return;
 
@@ -281,11 +336,56 @@ export default function LiveBrowserWorkspace({
     };
   }, [isFullscreen, hasControl, syncDeviceViewport]);
 
-  // Sync native browser Fullscreen API state & lock body scroll only while in Full Screen
+  const renderFrame = useCallback((base64Jpeg, forceRedraw = false) => {
+    const canvas = canvasRef.current;
+    if (!canvas || !base64Jpeg) return;
+    lastFrameBase64Ref.current = base64Jpeg;
+
+    if (frameBusyRef.current && !forceRedraw) return;
+
+    if (!imgRef.current) {
+      imgRef.current = new Image();
+    }
+    const img = imgRef.current;
+    frameBusyRef.current = true;
+
+    img.onload = () => {
+      frameBusyRef.current = false;
+      const activeCanvas = canvasRef.current;
+      if (!activeCanvas) return;
+      const ctx = activeCanvas.getContext("2d", { alpha: false });
+      if (!ctx) return;
+
+      const targetW = img.naturalWidth || viewportRef.current.width;
+      const targetH = img.naturalHeight || viewportRef.current.height;
+      if (activeCanvas.width !== targetW || activeCanvas.height !== targetH) {
+        activeCanvas.width = targetW;
+        activeCanvas.height = targetH;
+      }
+      ctx.drawImage(img, 0, 0, activeCanvas.width, activeCanvas.height);
+      setHasFirstFrame(true);
+    };
+
+    img.onerror = () => {
+      frameBusyRef.current = false;
+    };
+
+    img.src = `data:image/jpeg;base64,${base64Jpeg}`;
+  }, []);
+
+  useEffect(() => {
+    if (lastFrameBase64Ref.current) {
+      renderFrame(lastFrameBase64Ref.current, true);
+    }
+  }, [viewport.width, viewport.height, isFullscreen, renderFrame]);
+
   useEffect(() => {
     const handleFullscreenChange = () => {
       const active = Boolean(document.fullscreenElement);
       setIsFullscreen(active);
+      if (lastFrameBase64Ref.current) {
+        renderFrame(lastFrameBase64Ref.current, true);
+      }
       if (active) {
         setTimeout(() => canvasRef.current?.focus(), 50);
       }
@@ -295,7 +395,7 @@ export default function LiveBrowserWorkspace({
     return () => {
       document.removeEventListener("fullscreenchange", handleFullscreenChange);
     };
-  }, []);
+  }, [renderFrame]);
 
   useEffect(() => {
     if (!isFullscreen) return;
@@ -325,41 +425,28 @@ export default function LiveBrowserWorkspace({
           await el.requestFullscreen();
         }
         setIsFullscreen(true);
+        if (lastFrameBase64Ref.current) {
+          renderFrame(lastFrameBase64Ref.current, true);
+        }
         setTimeout(() => canvasRef.current?.focus(), 60);
       } else {
         if (document.fullscreenElement && document.exitFullscreen) {
           await document.exitFullscreen();
         }
         setIsFullscreen(false);
+        if (lastFrameBase64Ref.current) {
+          renderFrame(lastFrameBase64Ref.current, true);
+        }
       }
     } catch {
       setIsFullscreen((prev) => !prev);
+      if (lastFrameBase64Ref.current) {
+        renderFrame(lastFrameBase64Ref.current, true);
+      }
       setTimeout(() => canvasRef.current?.focus(), 60);
     }
   };
 
-  // Stable frame renderer using viewportRef so WebSocket effect never re-triggers
-  const renderFrame = useCallback((base64Jpeg) => {
-    const canvas = canvasRef.current;
-    if (!canvas || !base64Jpeg) return;
-
-    const img = new Image();
-    img.onload = () => {
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-      const targetW = img.naturalWidth || viewportRef.current.width;
-      const targetH = img.naturalHeight || viewportRef.current.height;
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
-      }
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      setHasFirstFrame(true);
-    };
-    img.src = `data:image/jpeg;base64,${base64Jpeg}`;
-  }, []);
-
-  // React to external terminal session updates without tearing down active streams on normal updates
   useEffect(() => {
     if (session?.status && TERMINAL_STATES.includes(session.status)) {
       manualCloseRef.current = true;
@@ -374,7 +461,6 @@ export default function LiveBrowserWorkspace({
     }
   }, [session?.status, session?.statusReason]);
 
-  // Manage WebSocket lifecycle cleanly without re-render disconnect loops
   useEffect(() => {
     if (!session?.sessionId || !workerWsUrl || !ticket) return;
     if (TERMINAL_STATES.includes(session?.status)) return;
@@ -407,7 +493,6 @@ export default function LiveBrowserWorkspace({
       lastSentViewportRef.current = { width: 0, height: 0 };
       syncDeviceViewport(true);
 
-      // Keep ngrok / proxy WebSocket alive when page is idle
       if (clientPingTimerRef.current) {
         clearInterval(clientPingTimerRef.current);
       }
@@ -433,7 +518,15 @@ export default function LiveBrowserWorkspace({
       if (msg.type === "connected") {
         setStreamState("CONNECTED");
         setStatusNotice("");
+        if (typeof msg.isLoading === "boolean") {
+          if (msg.isLoading) startVisualPageLoading(msg.currentUrl);
+          else stopVisualPageLoading();
+        }
         if (msg.viewport?.width && msg.viewport?.height) {
+          viewportRef.current = {
+            width: msg.viewport.width,
+            height: msg.viewport.height,
+          };
           setViewport({
             width: msg.viewport.width,
             height: msg.viewport.height,
@@ -448,11 +541,26 @@ export default function LiveBrowserWorkspace({
         return;
       }
 
+      if (msg.type === "loading") {
+        if (msg.loading) {
+          startVisualPageLoading(msg.currentUrl);
+        } else {
+          stopVisualPageLoading();
+          if (msg.currentUrl) setCurrentUrl(msg.currentUrl);
+          if (msg.pageTitle) setPageTitle(msg.pageTitle);
+        }
+        return;
+      }
+
       if (
         msg.type === "viewport" &&
         msg.viewport?.width &&
         msg.viewport?.height
       ) {
+        viewportRef.current = {
+          width: msg.viewport.width,
+          height: msg.viewport.height,
+        };
         setViewport({
           width: msg.viewport.width,
           height: msg.viewport.height,
@@ -583,39 +691,52 @@ export default function LiveBrowserWorkspace({
     reconnectAttempt,
     renderFrame,
     syncDeviceViewport,
+    startVisualPageLoading,
+    stopVisualPageLoading,
   ]);
 
-  // Map CSS mouse/touch coordinates onto exact Chromium viewport coordinates
-  const mapCanvasCoords = useCallback(
-    (clientX, clientY) => {
-      const canvas = canvasRef.current;
-      if (!canvas) return { x: 0, y: 0 };
-      const rect = canvas.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) return { x: 0, y: 0 };
+  // Accurately map mouse/touch coordinates to the actual rendered image area inside object-contain canvas
+  const mapCanvasCoords = useCallback((clientX, clientY) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return { x: 0, y: 0 };
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return { x: 0, y: 0 };
 
-      const scaleX = viewport.width / rect.width;
-      const scaleY = viewport.height / rect.height;
+    const vw = canvas.width || viewportRef.current.width || 1280;
+    const vh = canvas.height || viewportRef.current.height || 800;
 
-      const x = Math.max(
-        0,
-        Math.min(
-          viewport.width - 1,
-          Math.round((clientX - rect.left) * scaleX),
-        ),
-      );
-      const y = Math.max(
-        0,
-        Math.min(
-          viewport.height - 1,
-          Math.round((clientY - rect.top) * scaleY),
-        ),
-      );
-      return { x, y };
-    },
-    [viewport.height, viewport.width],
-  );
+    const containerAspect = rect.width / rect.height;
+    const imageAspect = vw / vh;
 
-  // Lock outer page scroll and forward wheel/touch scrolling directly to remote browser whenever pointer is inside
+    let renderWidth = rect.width;
+    let renderHeight = rect.height;
+    let offsetLeft = 0;
+    let offsetTop = 0;
+
+    if (imageAspect > containerAspect) {
+      renderWidth = rect.width;
+      renderHeight = rect.width / imageAspect;
+      offsetTop = (rect.height - renderHeight) / 2;
+    } else {
+      renderHeight = rect.height;
+      renderWidth = rect.height * imageAspect;
+      offsetLeft = (rect.width - renderWidth) / 2;
+    }
+
+    const relX = clientX - rect.left - offsetLeft;
+    const relY = clientY - rect.top - offsetTop;
+
+    const x = Math.max(
+      0,
+      Math.min(vw - 1, Math.round((relX / renderWidth) * vw)),
+    );
+    const y = Math.max(
+      0,
+      Math.min(vh - 1, Math.round((relY / renderHeight) * vh)),
+    );
+    return { x, y };
+  }, []);
+
   useEffect(() => {
     const container = canvasContainerRef.current;
     if (!container || !hasControl) return;
@@ -640,7 +761,6 @@ export default function LiveBrowserWorkspace({
     const handleNativeWheel = (e) => {
       if (STREAM_TERMINAL_STATES.includes(streamStateRef.current)) return;
 
-      // Always trap wheel inside the remote browser window so the outer page never scrolls
       e.preventDefault();
       e.stopPropagation();
 
@@ -707,11 +827,11 @@ export default function LiveBrowserWorkspace({
       }
     };
 
-    const handleTouchEnd = () => {
+    const handleTouchEnd = (e) => {
       if (touchState && !touchState.moved) {
+        e.preventDefault();
         const { x, y } = mapCanvasCoords(touchState.startX, touchState.startY);
-        sendControlInput({ action: "mousedown", x, y, button: "left" });
-        sendControlInput({ action: "mouseup", x, y, button: "left" });
+        sendControlInput({ action: "click", x, y, button: "left" });
       }
       touchState = null;
     };
@@ -723,7 +843,7 @@ export default function LiveBrowserWorkspace({
     container.addEventListener("touchmove", handleTouchMove, {
       passive: false,
     });
-    container.addEventListener("touchend", handleTouchEnd, { passive: true });
+    container.addEventListener("touchend", handleTouchEnd, { passive: false });
 
     return () => {
       container.removeEventListener("wheel", handleNativeWheel);
@@ -754,7 +874,8 @@ export default function LiveBrowserWorkspace({
 
   const handleMouseDown = (e) => {
     if (!hasControl) return;
-    canvasRef.current?.focus();
+    e.preventDefault();
+    canvasRef.current?.focus({ preventScroll: true });
     const { x, y } = mapCanvasCoords(e.clientX, e.clientY);
     sendControlInput({
       action: "mousedown",
@@ -766,6 +887,7 @@ export default function LiveBrowserWorkspace({
 
   const handleMouseUp = (e) => {
     if (!hasControl) return;
+    e.preventDefault();
     const { x, y } = mapCanvasCoords(e.clientX, e.clientY);
     sendControlInput({
       action: "mouseup",
@@ -786,6 +908,16 @@ export default function LiveBrowserWorkspace({
   const handleKeyUp = (e) => {
     if (!hasControl) return;
     sendControlInput({ action: "keyup", key: e.key });
+  };
+
+  const handleNavCommand = (command) => {
+    if (!hasControl || streamState !== "CONNECTED") return;
+    if (command === "stop") {
+      stopVisualPageLoading();
+    } else {
+      startVisualPageLoading();
+    }
+    sendControlInput({ action: "nav", command });
   };
 
   const handleManualReconnect = async () => {
@@ -818,6 +950,7 @@ export default function LiveBrowserWorkspace({
 
   const badgeStyle = STATUS_STYLES[streamState] || STATUS_STYLES.DISCONNECTED;
   const isTerminal = STREAM_TERMINAL_STATES.includes(streamState);
+  const displayHost = getDisplayHost(currentUrl);
   const deviceModeLabel =
     viewport.width < 640
       ? `Mobile (${viewport.width}×${viewport.height})`
@@ -831,37 +964,71 @@ export default function LiveBrowserWorkspace({
       className={
         isFullscreen
           ? "fixed inset-0 z-50 h-[100dvh] w-screen flex flex-col bg-[#0B1410] overflow-hidden"
-          : "rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-card)] shadow-sm overflow-hidden"
+          : "rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-card)] shadow-md overflow-hidden"
       }
     >
-      {/* Top Role & Status Header */}
+      {/* Browser Top Window & Active Tab Bar */}
       <div
-        className={`px-3 sm:px-5 py-2.5 sm:py-3 border-b flex flex-wrap items-center justify-between gap-2 shrink-0 ${
+        className={`px-3 sm:px-4 pt-2 border-b flex items-end justify-between gap-2 shrink-0 ${
           isFullscreen
-            ? "bg-[#111E18] border-white/10 text-white"
+            ? "bg-[#0A130F] border-white/10 text-white"
             : "bg-[var(--bg-card-muted)] border-[var(--border-soft)]"
         }`}
       >
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          <div className="hidden sm:flex items-center gap-1.5 pb-2 pr-1 shrink-0">
+            <span className="w-2.5 h-2.5 rounded-full bg-rose-500/80" />
+            <span className="w-2.5 h-2.5 rounded-full bg-amber-400/80" />
+            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500/80" />
+          </div>
+
           {!isFullscreen && onBackToList && (
             <button
               type="button"
               onClick={onBackToList}
-              className="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-main)] hover:border-[var(--accent)] transition cursor-pointer"
+              className="mb-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-main)] hover:border-[var(--accent)] transition cursor-pointer shrink-0"
             >
-              ← All Sessions
+              ← Sessions
             </button>
           )}
 
+          {/* Active Browser Tab with Live Loading Spinner */}
+          <div
+            className={`flex items-center gap-2 px-3 py-1.5 rounded-t-xl border-t border-x text-xs font-medium min-w-0 max-w-[260px] sm:max-w-[360px] ${
+              isFullscreen
+                ? "bg-[#0E1914] border-white/12 text-white"
+                : "bg-[var(--bg-page)] border-[var(--border-soft)] text-[var(--text-main)]"
+            }`}
+          >
+            {isPageLoading ? (
+              <span className="w-3.5 h-3.5 rounded-full border-2 border-emerald-500/30 border-t-emerald-500 animate-spin shrink-0" />
+            ) : (
+              <span className="w-3.5 h-3.5 rounded-sm bg-emerald-600 text-white text-[9px] font-bold flex items-center justify-center shrink-0">
+                G
+              </span>
+            )}
+            <span className="truncate">
+              {isPageLoading
+                ? `Loading ${displayHost}...`
+                : pageTitle || displayHost}
+            </span>
+          </div>
+        </div>
+
+        {/* Right Controls */}
+        <div className="flex items-center gap-1.5 sm:gap-2 pb-1.5 shrink-0">
           <span
-            className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium border ${badgeStyle.badge}`}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border ${badgeStyle.badge}`}
           >
             <span className={`w-2 h-2 rounded-full ${badgeStyle.dot}`} />
-            {badgeStyle.label}
+            <span className="hidden sm:inline">{badgeStyle.label}</span>
+            <span className="sm:hidden">
+              {streamState === "CONNECTED" ? "Live" : streamState}
+            </span>
           </span>
 
           <span
-            className={`hidden sm:inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-mono border ${
+            className={`hidden lg:inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-mono border ${
               isFullscreen
                 ? "bg-white/8 text-white/80 border-white/15"
                 : "bg-[var(--bg-card)] text-[var(--text-muted)] border-[var(--border-soft)]"
@@ -870,48 +1037,22 @@ export default function LiveBrowserWorkspace({
             {deviceModeLabel}
           </span>
 
-          {isOwner ? (
+          {connectedParticipants.length > 1 && (
             <span
-              className={`hidden md:inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border ${
+              className={`hidden md:inline-flex items-center px-2 py-1 rounded-full text-[11px] font-medium ${
                 isFullscreen
-                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/25"
-                  : "bg-[var(--accent-tint)] text-[var(--accent-tint-text)] border-[var(--accent)]/20"
+                  ? "bg-white/10 text-white/80"
+                  : "bg-[var(--bg-card)] text-[var(--text-muted)] border border-[var(--border-soft)]"
               }`}
             >
-              Owner Control Active
-            </span>
-          ) : hasControl ? (
-            <span
-              className={`hidden md:inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border ${
-                isFullscreen
-                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/25"
-                  : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/25"
-              }`}
-            >
-              Shared Interactive Control
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-sky-500/10 text-sky-700 dark:text-sky-300 border border-sky-500/25">
-              View-Only Mode
+              {connectedParticipants.length} online
             </span>
           )}
-        </div>
 
-        <div className="flex items-center gap-1.5 sm:gap-2">
-          <span
-            className={`text-xs hidden lg:inline ${
-              isFullscreen ? "text-white/70" : "text-[var(--text-muted)]"
-            }`}
-          >
-            {connectedParticipants.length} participant
-            {connectedParticipants.length === 1 ? "" : "s"} online
-          </span>
-
-          {/* Full Screen / Exit Full Screen Button */}
           <button
             type="button"
             onClick={toggleFullscreen}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
               isFullscreen
                 ? "bg-white/12 hover:bg-white/20 text-white border border-white/20"
                 : "bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white shadow-xs"
@@ -954,26 +1095,12 @@ export default function LiveBrowserWorkspace({
             )}
           </button>
 
-          {!isTerminal && (
-            <button
-              type="button"
-              onClick={handleManualReconnect}
-              className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
-                isFullscreen
-                  ? "border-white/15 bg-white/8 text-white hover:bg-white/15"
-                  : "border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-main)] hover:border-[var(--accent)]"
-              }`}
-            >
-              Reconnect
-            </button>
-          )}
-
           {isOwner && !isTerminal && onStopSession && (
             <button
               type="button"
               onClick={handleStopClick}
               disabled={stopping}
-              className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 transition cursor-pointer"
+              className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 transition cursor-pointer"
             >
               {stopping ? "Stopping..." : "Stop"}
             </button>
@@ -981,9 +1108,9 @@ export default function LiveBrowserWorkspace({
         </div>
       </div>
 
-      {/* Browser Address & Navigation Toolbar */}
+      {/* Browser Address & Navigation Toolbar + Top Loading Progress Line */}
       <div
-        className={`px-3 sm:px-4 py-2 border-b flex items-center gap-2 shrink-0 ${
+        className={`relative px-3 sm:px-4 py-2 border-b flex items-center gap-2 shrink-0 ${
           isFullscreen
             ? "bg-[#0E1914] border-white/10 text-white"
             : "bg-[var(--bg-page)] border-[var(--border-soft)]"
@@ -995,10 +1122,8 @@ export default function LiveBrowserWorkspace({
               type="button"
               title="Back"
               disabled={streamState !== "CONNECTED"}
-              onClick={() =>
-                sendControlInput({ action: "nav", command: "back" })
-              }
-              className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg border text-xs font-semibold disabled:opacity-40 transition cursor-pointer ${
+              onClick={() => handleNavCommand("back")}
+              className={`w-7 h-7 sm:w-8 sm:h-8 rounded-full border text-xs font-semibold disabled:opacity-40 transition cursor-pointer flex items-center justify-center ${
                 isFullscreen
                   ? "border-white/15 bg-white/8 text-white hover:bg-white/15"
                   : "border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-main)] hover:border-[var(--accent)]"
@@ -1010,10 +1135,8 @@ export default function LiveBrowserWorkspace({
               type="button"
               title="Forward"
               disabled={streamState !== "CONNECTED"}
-              onClick={() =>
-                sendControlInput({ action: "nav", command: "forward" })
-              }
-              className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg border text-xs font-semibold disabled:opacity-40 transition cursor-pointer ${
+              onClick={() => handleNavCommand("forward")}
+              className={`w-7 h-7 sm:w-8 sm:h-8 rounded-full border text-xs font-semibold disabled:opacity-40 transition cursor-pointer flex items-center justify-center ${
                 isFullscreen
                   ? "border-white/15 bg-white/8 text-white hover:bg-white/15"
                   : "border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-main)] hover:border-[var(--accent)]"
@@ -1023,40 +1146,97 @@ export default function LiveBrowserWorkspace({
             </button>
             <button
               type="button"
-              title="Reload Page"
+              title={isPageLoading ? "Stop loading" : "Reload page"}
               disabled={streamState !== "CONNECTED"}
               onClick={() =>
-                sendControlInput({ action: "nav", command: "reload" })
+                handleNavCommand(isPageLoading ? "stop" : "reload")
               }
-              className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg border text-xs font-semibold disabled:opacity-40 transition cursor-pointer ${
+              className={`w-7 h-7 sm:w-8 sm:h-8 rounded-full border text-xs font-semibold disabled:opacity-40 transition cursor-pointer flex items-center justify-center ${
                 isFullscreen
                   ? "border-white/15 bg-white/8 text-white hover:bg-white/15"
                   : "border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-main)] hover:border-[var(--accent)]"
               }`}
             >
-              ↻
+              {isPageLoading ? "✕" : "↻"}
             </button>
           </div>
         )}
 
+        {/* Omnibox / URL Bar */}
         <div
-          className={`flex-1 min-w-0 px-2.5 sm:px-3 py-1.5 rounded-lg border flex items-center gap-2 text-xs ${
+          className={`flex-1 min-w-0 px-3 py-1.5 rounded-full border flex items-center justify-between gap-2 text-xs ${
             isFullscreen
-              ? "border-white/15 bg-black/40 text-white"
+              ? "border-white/15 bg-black/45 text-white"
               : "border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-main)]"
           }`}
         >
-          <span className="text-emerald-500 font-semibold shrink-0">HTTPS</span>
-          <span className="truncate font-mono">{currentUrl}</span>
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="inline-flex items-center gap-1 text-emerald-500 font-semibold shrink-0">
+              <svg
+                className="w-3.5 h-3.5"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth="2.2"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M16.5 10.5V6.75a4.5 4.5 0 10-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 002.25-2.25v-6.75a2.25 2.25 0 00-2.25-2.25H6.75a2.25 2.25 0 00-2.25 2.25v6.75a2.25 2.25 0 002.25 2.25z"
+                />
+              </svg>
+              <span className="hidden sm:inline">https://</span>
+            </span>
+            <span className="truncate font-mono text-[11px] sm:text-xs">
+              {currentUrl.replace(/^https?:\/\//, "")}
+            </span>
+          </div>
+
+          {isPageLoading ? (
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-500 shrink-0">
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
+              Loading page...
+            </span>
+          ) : (
+            <span
+              className={`hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium shrink-0 ${
+                isFullscreen
+                  ? "bg-white/8 text-white/65"
+                  : "bg-[var(--bg-card-muted)] text-[var(--text-muted)]"
+              }`}
+            >
+              {isOwner
+                ? "Owner Control"
+                : hasControl
+                  ? "Shared Control"
+                  : "View Only"}
+            </span>
+          )}
         </div>
 
-        <div
-          className={`text-[11px] truncate max-w-[240px] hidden md:block ${
-            isFullscreen ? "text-white/60" : "text-[var(--text-muted)]"
-          }`}
-        >
-          {pageTitle}
-        </div>
+        {!isTerminal && (
+          <button
+            type="button"
+            title="Reconnect Stream"
+            onClick={handleManualReconnect}
+            className={`px-2.5 py-1.5 rounded-full text-xs font-medium border transition cursor-pointer shrink-0 ${
+              isFullscreen
+                ? "border-white/15 bg-white/8 text-white hover:bg-white/15"
+                : "border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-main)] hover:border-[var(--accent)]"
+            }`}
+          >
+            Reconnect
+          </button>
+        )}
+
+        {loadingProgress > 0 && (
+          <div className="absolute bottom-0 left-0 right-0 h-[3px] bg-transparent overflow-hidden pointer-events-none">
+            <div
+              className="h-full bg-gradient-to-r from-emerald-400 via-teal-400 to-emerald-500 transition-all duration-300 ease-out"
+              style={{ width: `${loadingProgress}%` }}
+            />
+          </div>
+        )}
       </div>
 
       {/* Optional Warning / Reconnect Notice Bar */}
@@ -1073,7 +1253,7 @@ export default function LiveBrowserWorkspace({
         </div>
       )}
 
-      {/* Main Live Viewport Canvas (overscroll-contain locks outer page scroll when pointer is inside) */}
+      {/* Main Live Viewport Canvas */}
       <div
         ref={canvasContainerRef}
         className={`group relative bg-[#0B1410] flex items-center justify-center overflow-hidden overscroll-contain select-none ${
@@ -1087,6 +1267,7 @@ export default function LiveBrowserWorkspace({
           width={viewport.width}
           height={viewport.height}
           tabIndex={hasControl ? 0 : -1}
+          style={{ touchAction: "none" }}
           onContextMenu={(e) => e.preventDefault()}
           onMouseMove={hasControl ? handleMouseMove : undefined}
           onMouseDown={hasControl ? handleMouseDown : undefined}
@@ -1095,10 +1276,20 @@ export default function LiveBrowserWorkspace({
           onKeyUp={hasControl ? handleKeyUp : undefined}
           className={`w-full h-full object-contain outline-none ${
             hasControl
-              ? "cursor-default focus:ring-2 focus:ring-[var(--accent)]"
+              ? "cursor-pointer focus:ring-2 focus:ring-[var(--accent)]"
               : "pointer-events-none cursor-not-allowed"
           }`}
         />
+
+        {/* Chrome-style Bottom-Left Status Bubble when a Page is Loading */}
+        {isPageLoading && hasFirstFrame && !isTerminal && (
+          <div className="absolute bottom-3 left-3 px-3 py-1.5 rounded-lg bg-[#111E18]/92 text-white text-[11px] font-medium border border-white/15 shadow-lg backdrop-blur-md flex items-center gap-2 pointer-events-none">
+            <span className="w-3 h-3 rounded-full border-2 border-emerald-400/30 border-t-emerald-400 animate-spin shrink-0" />
+            <span className="truncate max-w-[260px] sm:max-w-[380px]">
+              Waiting for {displayHost}...
+            </span>
+          </div>
+        )}
 
         {/* Quick Full Screen Prompt Pill in Normal View */}
         {!isFullscreen && hasFirstFrame && !isTerminal && (
@@ -1129,7 +1320,7 @@ export default function LiveBrowserWorkspace({
           <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#0B1410]/90 text-white p-6 text-center">
             <div className="w-9 h-9 rounded-full border-2 border-white/25 border-t-emerald-400 animate-spin mb-3" />
             <p className="text-sm font-medium">
-              Attaching to isolated remote Chromium browser...
+              Connecting to UK remote browser & loading {displayHost}...
             </p>
             <p className="text-xs text-white/65 mt-1 max-w-md">
               This session stays active on the server even if you refresh or

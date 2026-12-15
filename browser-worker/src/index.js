@@ -49,7 +49,6 @@ async function bootstrap() {
     const parsedUrl = new URL(req.url || "/", "http://localhost");
     const pathname = parsedUrl.pathname;
 
-    // Public health probe for load balancers / systemd / PM2
     if (req.method === "GET" && pathname === "/health") {
       return sendJson(res, 200, {
         ok: true,
@@ -57,10 +56,10 @@ async function bootstrap() {
         activeSessions: sessionManager.getActiveCount(),
         maxConcurrentSessions: config.maxConcurrentSessions,
         browserConnected: Boolean(sessionManager.browser?.isConnected()),
+        proxyConfigured: Boolean(config.proxyServer),
       });
     }
 
-    // All /internal/* endpoints require x-worker-secret
     if (!pathname.startsWith("/internal/")) {
       return sendJson(res, 404, { error: "Not found" });
     }
@@ -76,6 +75,8 @@ async function bootstrap() {
           sessionId: body.sessionId,
           targetUrl: body.targetUrl,
           expiresAt: body.expiresAt,
+          isMobile: Boolean(body.isMobile),
+          viewport: body.viewport,
         });
         return sendJson(res, 200, state);
       }

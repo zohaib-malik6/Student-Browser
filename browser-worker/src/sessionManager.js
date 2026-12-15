@@ -12,6 +12,12 @@ const EXPIRY_PATTERNS = [
 
 const ALLOWED_MOUSE_BUTTONS = new Set(["left", "right", "middle"]);
 
+const MOBILE_USER_AGENT =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+
+const DESKTOP_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
 export class SessionManager {
   constructor() {
     this.browser = null;
@@ -49,27 +55,31 @@ export class SessionManager {
 
     this.browserLaunching = (async () => {
       console.log("[Chromium] Launching headless browser process...");
-      const browser = await chromium.launch({
-        headless: true,
-        args: [
-          "--no-sandbox",
-          "--disable-setuid-sandbox",
-          "--disable-dev-shm-usage",
-          "--disable-gpu",
-          "--disable-software-rasterizer",
-          "--disable-extensions",
-          "--disable-background-networking",
-          "--disable-sync",
-          "--metrics-recording-only",
-          "--disable-default-apps",
-          "--mute-audio",
-          "--disable-background-timer-throttling",
-          "--disable-backgrounding-occluded-windows",
-          "--disable-renderer-backgrounding",
-          "--no-first-run",
-          "--no-default-browser-check",
-        ],
-      });
+
+      const launchArgs = [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-blink-features=AutomationControlled",
+        "--disable-infobars",
+        "--window-size=1280,800",
+        "--lang=en-GB,en",
+        "--no-first-run",
+        "--no-default-browser-check",
+      ];
+
+      const browser = await chromium
+        .launch({
+          headless: true,
+          channel: "chrome",
+          args: launchArgs,
+        })
+        .catch(() =>
+          chromium.launch({
+            headless: true,
+            args: launchArgs,
+          }),
+        );
 
       browser.on("disconnected", () => {
         console.error("[Chromium] Browser process disconnected unexpectedly.");
@@ -139,7 +149,7 @@ export class SessionManager {
     return count;
   }
 
-  async startSession({ sessionId, targetUrl, expiresAt }) {
+  async startSession({ sessionId, targetUrl, expiresAt, isMobile, viewport }) {
     if (!sessionId) {
       const err = new Error("sessionId is required");
       err.status = 400;
@@ -172,22 +182,61 @@ export class SessionManager {
       throw err;
     }
 
+    const mobileMode = Boolean(isMobile);
+    const initialW = mobileMode
+      ? Math.max(360, Math.min(430, Number(viewport?.width) || 390))
+      : Math.max(
+          800,
+          Math.min(1366, Number(viewport?.width) || config.viewportWidth),
+        );
+    const initialH = mobileMode
+      ? Math.max(600, Math.min(920, Number(viewport?.height) || 844))
+      : Math.max(
+          540,
+          Math.min(900, Number(viewport?.height) || config.viewportHeight),
+        );
+
     const browser = await this.ensureBrowser();
 
-    const context = await browser.newContext({
-      viewport: {
-        width: config.viewportWidth,
-        height: config.viewportHeight,
-      },
+    const contextOptions = {
+      viewport: { width: initialW, height: initialH },
       deviceScaleFactor: 1,
+      isMobile: mobileMode,
+      hasTouch: mobileMode,
       reducedMotion: "reduce",
       locale: "en-GB",
       timezoneId: "Europe/London",
-      userAgent:
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
-    });
+      userAgent: mobileMode ? MOBILE_USER_AGENT : DESKTOP_USER_AGENT,
+    };
+
+    if (config.proxyServer) {
+      contextOptions.proxy = {
+        server: config.proxyServer,
+        ...(config.proxyUsername ? { username: config.proxyUsername } : {}),
+        ...(config.proxyPassword ? { password: config.proxyPassword } : {}),
+      };
+      console.log(
+        `[Session ${sessionId}] Routing traffic through proxy: ${config.proxyServer}`,
+      );
+    }
+
+    const context = await browser.newContext(contextOptions);
 
     const page = await context.newPage();
+
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+      Object.defineProperty(navigator, "languages", {
+        get: () => ["en-GB", "en"],
+      });
+      Object.defineProperty(navigator, "plugins", {
+        get: () => [1, 2, 3, 4, 5],
+      });
+      if (!window.chrome) {
+        window.chrome = { runtime: {} };
+      }
+    });
+
     const cdp = await context.newCDPSession(page);
 
     const parsedExpiry = expiresAt
@@ -199,10 +248,12 @@ export class SessionManager {
       context,
       page,
       cdp,
-      viewportWidth: config.viewportWidth,
-      viewportHeight: config.viewportHeight,
+      isMobile: mobileMode,
+      viewportWidth: initialW,
+      viewportHeight: initialH,
       status: "RUNNING",
-      browserStatus: "READY",
+      browserStatus: "LOADING",
+      isLoading: true,
       targetUrl: resolvedUrl,
       currentUrl: resolvedUrl,
       pageTitle: "",
@@ -233,6 +284,21 @@ export class SessionManager {
       } catch {}
     });
 
+    page.on("request", (req) => {
+      if (req.isNavigationRequest() && req.frame() === page.mainFrame()) {
+        const reqUrl = req.url();
+        if (reqUrl && reqUrl !== "about:blank" && isAllowedUrl(reqUrl)) {
+          entry.isLoading = true;
+          entry.browserStatus = "LOADING";
+          this.broadcastControl(entry, {
+            type: "loading",
+            loading: true,
+            currentUrl: reqUrl,
+          });
+        }
+      }
+    });
+
     page.on("framenavigated", async (frame) => {
       if (frame !== page.mainFrame()) return;
       const newUrl = frame.url();
@@ -242,6 +308,13 @@ export class SessionManager {
         console.warn(
           `[Session ${sessionId}] Blocked unauthorized navigation to ${newUrl}`,
         );
+        entry.isLoading = false;
+        this.broadcastControl(entry, {
+          type: "loading",
+          loading: false,
+          currentUrl: entry.currentUrl,
+          pageTitle: entry.pageTitle,
+        });
         this.broadcastControl(entry, {
           type: "notice",
           level: "warning",
@@ -257,7 +330,6 @@ export class SessionManager {
 
       entry.currentUrl = newUrl;
       entry.pageTitle = await page.title().catch(() => "");
-      entry.browserStatus = "PAGE_LOADED";
 
       this.broadcastControl(entry, {
         type: "navigation",
@@ -268,11 +340,40 @@ export class SessionManager {
       await this.inspectForThirdPartyExpiry(entry);
     });
 
+    page.on("domcontentloaded", async () => {
+      entry.currentUrl = page.url();
+      entry.pageTitle = await page.title().catch(() => "");
+      this.broadcastControl(entry, {
+        type: "navigation",
+        currentUrl: entry.currentUrl,
+        pageTitle: entry.pageTitle,
+      });
+    });
+
     page.on("load", async () => {
       entry.currentUrl = page.url();
       entry.pageTitle = await page.title().catch(() => "");
       entry.browserStatus = "PAGE_LOADED";
+      entry.isLoading = false;
+      this.broadcastControl(entry, {
+        type: "loading",
+        loading: false,
+        currentUrl: entry.currentUrl,
+        pageTitle: entry.pageTitle,
+      });
       await this.inspectForThirdPartyExpiry(entry);
+    });
+
+    page.on("requestfailed", (req) => {
+      if (req.isNavigationRequest() && req.frame() === page.mainFrame()) {
+        entry.isLoading = false;
+        this.broadcastControl(entry, {
+          type: "loading",
+          loading: false,
+          currentUrl: entry.currentUrl,
+          pageTitle: entry.pageTitle,
+        });
+      }
     });
 
     page.on("crash", async () => {
@@ -297,7 +398,7 @@ export class SessionManager {
         let frameMsg = null;
 
         for (const ws of entry.clients.keys()) {
-          if (ws.readyState === 1 && ws.bufferedAmount < 96 * 1024) {
+          if (ws.readyState === 1 && ws.bufferedAmount < 64 * 1024) {
             if (!frameMsg) {
               frameMsg = JSON.stringify({
                 type: "frame",
@@ -321,7 +422,9 @@ export class SessionManager {
       entry.currentUrl = page.url();
       entry.pageTitle = await page.title().catch(() => "");
       entry.browserStatus = "PAGE_LOADED";
+      entry.isLoading = false;
     } catch (navErr) {
+      entry.isLoading = false;
       console.warn(
         `[Session ${sessionId}] Initial navigation notice: ${navErr.message}`,
       );
@@ -346,9 +449,7 @@ export class SessionManager {
         .catch(() => "");
 
       const combined = `${title}\n${url}\n${bodySnippet}`;
-      const expiredMatch = EXPIRY_PATTERNS.some((rx) => rx.test(combined));
-
-      if (expiredMatch) {
+      if (EXPIRY_PATTERNS.some((rx) => rx.test(combined))) {
         entry.status = "EXPIRED";
         entry.browserStatus = "SESSION_EXPIRED";
         entry.statusReason =
@@ -412,8 +513,10 @@ export class SessionManager {
         participantId: clientInfo.participantId,
         status: entry.status,
         browserStatus: entry.browserStatus,
+        isLoading: Boolean(entry.isLoading),
         currentUrl: entry.currentUrl,
         pageTitle: entry.pageTitle,
+        isMobile: entry.isMobile,
         viewport: {
           width: entry.viewportWidth,
           height: entry.viewportHeight,
@@ -517,7 +620,7 @@ export class SessionManager {
         quality: config.screencastQuality,
         maxWidth: entry.viewportWidth,
         maxHeight: entry.viewportHeight,
-        everyNthFrame: 3,
+        everyNthFrame: 2,
       });
       entry.screencastActive = true;
     } catch (err) {
@@ -580,11 +683,11 @@ export class SessionManager {
         case "viewport": {
           const nextW = Math.max(
             360,
-            Math.min(1440, Math.round(Number(payload.width) || 1280)),
+            Math.min(1366, Math.round(Number(payload.width) || 1280)),
           );
           const nextH = Math.max(
-            480,
-            Math.min(1080, Math.round(Number(payload.height) || 800)),
+            540,
+            Math.min(920, Math.round(Number(payload.height) || 800)),
           );
           if (nextW === entry.viewportWidth && nextH === entry.viewportHeight) {
             break;
@@ -611,6 +714,15 @@ export class SessionManager {
           }
           break;
         }
+        case "click": {
+          const btn = ALLOWED_MOUSE_BUTTONS.has(payload.button)
+            ? payload.button
+            : "left";
+          await entry.page.mouse.click(clampX(payload.x), clampY(payload.y), {
+            button: btn,
+          });
+          break;
+        }
         case "mousedown": {
           const btn = ALLOWED_MOUSE_BUTTONS.has(payload.button)
             ? payload.button
@@ -623,7 +735,6 @@ export class SessionManager {
           const btn = ALLOWED_MOUSE_BUTTONS.has(payload.button)
             ? payload.button
             : "left";
-          await entry.page.mouse.move(clampX(payload.x), clampY(payload.y));
           await entry.page.mouse.up({ button: btn });
           break;
         }
@@ -659,11 +770,59 @@ export class SessionManager {
         }
         case "nav": {
           if (payload.command === "back") {
+            entry.isLoading = true;
+            this.broadcastControl(entry, {
+              type: "loading",
+              loading: true,
+              currentUrl: entry.currentUrl,
+            });
             await entry.page.goBack({ timeout: 10000 }).catch(() => {});
+            entry.isLoading = false;
+            this.broadcastControl(entry, {
+              type: "loading",
+              loading: false,
+              currentUrl: entry.currentUrl,
+              pageTitle: entry.pageTitle,
+            });
           } else if (payload.command === "forward") {
+            entry.isLoading = true;
+            this.broadcastControl(entry, {
+              type: "loading",
+              loading: true,
+              currentUrl: entry.currentUrl,
+            });
             await entry.page.goForward({ timeout: 10000 }).catch(() => {});
+            entry.isLoading = false;
+            this.broadcastControl(entry, {
+              type: "loading",
+              loading: false,
+              currentUrl: entry.currentUrl,
+              pageTitle: entry.pageTitle,
+            });
           } else if (payload.command === "reload") {
+            entry.isLoading = true;
+            this.broadcastControl(entry, {
+              type: "loading",
+              loading: true,
+              currentUrl: entry.currentUrl,
+            });
             await entry.page.reload({ timeout: 15000 }).catch(() => {});
+            entry.isLoading = false;
+            this.broadcastControl(entry, {
+              type: "loading",
+              loading: false,
+              currentUrl: entry.currentUrl,
+              pageTitle: entry.pageTitle,
+            });
+          } else if (payload.command === "stop") {
+            await entry.cdp.send("Page.stopLoading").catch(() => {});
+            entry.isLoading = false;
+            this.broadcastControl(entry, {
+              type: "loading",
+              loading: false,
+              currentUrl: entry.currentUrl,
+              pageTitle: entry.pageTitle,
+            });
           }
           break;
         }

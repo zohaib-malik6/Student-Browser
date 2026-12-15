@@ -199,3 +199,9 @@ body {
     scroll-behavior: auto !important;
   }
 }
+
+
+body.hide-student-navbar header,
+body.hide-student-navbar nav[data-main-navbar="true"] {
+  display: none !important;
+}
