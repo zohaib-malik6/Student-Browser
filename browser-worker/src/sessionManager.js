@@ -18,6 +18,8 @@ const MOBILE_USER_AGENT =
 const DESKTOP_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
+const MAX_WS_BUFFERED_BYTES = 512 * 1024;
+
 export class SessionManager {
   constructor() {
     this.browser = null;
@@ -385,20 +387,23 @@ export class SessionManager {
       });
     });
 
-    cdp.on("Page.screencastFrame", async (event) => {
+    cdp.on("Page.screencastFrame", (event) => {
       entry.lastFrameBase64 = event.data;
 
-      try {
-        await cdp.send("Page.screencastFrameAck", {
+      cdp
+        .send("Page.screencastFrameAck", {
           sessionId: event.sessionId,
-        });
-      } catch {}
+        })
+        .catch(() => {});
 
       if (entry.clients.size > 0) {
         let frameMsg = null;
 
         for (const ws of entry.clients.keys()) {
-          if (ws.readyState === 1 && ws.bufferedAmount < 64 * 1024) {
+          if (
+            ws.readyState === 1 &&
+            ws.bufferedAmount < MAX_WS_BUFFERED_BYTES
+          ) {
             if (!frameMsg) {
               frameMsg = JSON.stringify({
                 type: "frame",
@@ -538,7 +543,7 @@ export class SessionManager {
       try {
         const snap = await entry.cdp.send("Page.captureScreenshot", {
           format: "jpeg",
-          quality: config.screencastQuality,
+          quality: Math.min(65, Number(config.screencastQuality) || 60),
         });
         if (snap?.data) {
           entry.lastFrameBase64 = snap.data;
@@ -555,7 +560,7 @@ export class SessionManager {
     }
 
     this.broadcastParticipants(entry);
-    await sendHeartbeatPayload([this.serializeSessionState(entry)]);
+    sendHeartbeatPayload([this.serializeSessionState(entry)]).catch(() => {});
 
     return { ok: true };
   }
@@ -575,7 +580,7 @@ export class SessionManager {
       this.broadcastParticipants(entry);
     }
 
-    await sendHeartbeatPayload([this.serializeSessionState(entry)]);
+    sendHeartbeatPayload([this.serializeSessionState(entry)]).catch(() => {});
   }
 
   async kickParticipant(sessionId, participantId) {
@@ -606,7 +611,7 @@ export class SessionManager {
       } else {
         this.broadcastParticipants(entry);
       }
-      await sendHeartbeatPayload([this.serializeSessionState(entry)]);
+      sendHeartbeatPayload([this.serializeSessionState(entry)]).catch(() => {});
     }
 
     return kicked;
@@ -615,12 +620,18 @@ export class SessionManager {
   async ensureScreencastRunning(entry) {
     if (entry.screencastActive) return;
     try {
+      const baseQuality = Number(config.screencastQuality) || 62;
+      const quality =
+        entry.clients.size > 1
+          ? Math.max(48, Math.min(58, baseQuality))
+          : Math.max(55, Math.min(68, baseQuality));
+
       await entry.cdp.send("Page.startScreencast", {
         format: "jpeg",
-        quality: config.screencastQuality,
+        quality,
         maxWidth: entry.viewportWidth,
         maxHeight: entry.viewportHeight,
-        everyNthFrame: 2,
+        everyNthFrame: 1,
       });
       entry.screencastActive = true;
     } catch (err) {

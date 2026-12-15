@@ -138,6 +138,7 @@ export default function LiveBrowserWorkspace({
   const canvasRef = useRef(null);
   const imgRef = useRef(null);
   const frameBusyRef = useRef(false);
+  const pendingFrameRef = useRef(null);
   const lastFrameBase64Ref = useRef("");
   const pasteInputRef = useRef(null);
   const wsRef = useRef(null);
@@ -341,7 +342,11 @@ export default function LiveBrowserWorkspace({
     if (!canvas || !base64Jpeg) return;
     lastFrameBase64Ref.current = base64Jpeg;
 
-    if (frameBusyRef.current && !forceRedraw) return;
+    // Keep only the latest frame in buffer so slow connections never lag behind
+    if (frameBusyRef.current && !forceRedraw) {
+      pendingFrameRef.current = base64Jpeg;
+      return;
+    }
 
     if (!imgRef.current) {
       imgRef.current = new Image();
@@ -352,22 +357,37 @@ export default function LiveBrowserWorkspace({
     img.onload = () => {
       frameBusyRef.current = false;
       const activeCanvas = canvasRef.current;
-      if (!activeCanvas) return;
-      const ctx = activeCanvas.getContext("2d", { alpha: false });
-      if (!ctx) return;
-
-      const targetW = img.naturalWidth || viewportRef.current.width;
-      const targetH = img.naturalHeight || viewportRef.current.height;
-      if (activeCanvas.width !== targetW || activeCanvas.height !== targetH) {
-        activeCanvas.width = targetW;
-        activeCanvas.height = targetH;
+      if (activeCanvas) {
+        const ctx = activeCanvas.getContext("2d", { alpha: false });
+        if (ctx) {
+          const targetW = img.naturalWidth || viewportRef.current.width;
+          const targetH = img.naturalHeight || viewportRef.current.height;
+          if (
+            activeCanvas.width !== targetW ||
+            activeCanvas.height !== targetH
+          ) {
+            activeCanvas.width = targetW;
+            activeCanvas.height = targetH;
+          }
+          ctx.drawImage(img, 0, 0, activeCanvas.width, activeCanvas.height);
+          setHasFirstFrame(true);
+        }
       }
-      ctx.drawImage(img, 0, 0, activeCanvas.width, activeCanvas.height);
-      setHasFirstFrame(true);
+
+      if (pendingFrameRef.current) {
+        const nextFrame = pendingFrameRef.current;
+        pendingFrameRef.current = null;
+        renderFrame(nextFrame, true);
+      }
     };
 
     img.onerror = () => {
       frameBusyRef.current = false;
+      if (pendingFrameRef.current) {
+        const nextFrame = pendingFrameRef.current;
+        pendingFrameRef.current = null;
+        renderFrame(nextFrame, true);
+      }
     };
 
     img.src = `data:image/jpeg;base64,${base64Jpeg}`;
@@ -664,7 +684,7 @@ export default function LiveBrowserWorkspace({
         if (!manualCloseRef.current) {
           setReconnectAttempt((n) => n + 1);
         }
-      }, 3000);
+      }, 2000);
     };
 
     return () => {
@@ -866,7 +886,7 @@ export default function LiveBrowserWorkspace({
   const handleMouseMove = (e) => {
     if (!hasControl) return;
     const now = performance.now();
-    if (now - lastMoveSentRef.current < 120) return;
+    if (now - lastMoveSentRef.current < 180) return;
     lastMoveSentRef.current = now;
     const { x, y } = mapCanvasCoords(e.clientX, e.clientY);
     sendControlInput({ action: "mousemove", x, y });
