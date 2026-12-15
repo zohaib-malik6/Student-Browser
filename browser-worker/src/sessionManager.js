@@ -18,7 +18,7 @@ const MOBILE_USER_AGENT =
 const DESKTOP_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
-const MAX_WS_BUFFERED_BYTES = 512 * 1024;
+const MAX_WS_BUFFERED_BYTES = 192 * 1024;
 
 export class SessionManager {
   constructor() {
@@ -397,23 +397,17 @@ export class SessionManager {
         .catch(() => {});
 
       if (entry.clients.size > 0) {
-        let frameMsg = null;
+        let binaryFrame = null;
 
         for (const ws of entry.clients.keys()) {
           if (
             ws.readyState === 1 &&
             ws.bufferedAmount < MAX_WS_BUFFERED_BYTES
           ) {
-            if (!frameMsg) {
-              frameMsg = JSON.stringify({
-                type: "frame",
-                data: event.data,
-                metadata: event.metadata || null,
-                currentUrl: entry.currentUrl,
-                pageTitle: entry.pageTitle,
-              });
+            if (!binaryFrame) {
+              binaryFrame = Buffer.from(event.data, "base64");
             }
-            ws.send(frameMsg);
+            ws.send(binaryFrame, { binary: true });
           }
         }
       }
@@ -531,30 +525,16 @@ export class SessionManager {
     );
 
     if (entry.lastFrameBase64) {
-      ws.send(
-        JSON.stringify({
-          type: "frame",
-          data: entry.lastFrameBase64,
-          currentUrl: entry.currentUrl,
-          pageTitle: entry.pageTitle,
-        }),
-      );
+      ws.send(Buffer.from(entry.lastFrameBase64, "base64"), { binary: true });
     } else {
       try {
         const snap = await entry.cdp.send("Page.captureScreenshot", {
           format: "jpeg",
-          quality: Math.min(65, Number(config.screencastQuality) || 60),
+          quality: 52,
         });
         if (snap?.data) {
           entry.lastFrameBase64 = snap.data;
-          ws.send(
-            JSON.stringify({
-              type: "frame",
-              data: snap.data,
-              currentUrl: entry.currentUrl,
-              pageTitle: entry.pageTitle,
-            }),
-          );
+          ws.send(Buffer.from(snap.data, "base64"), { binary: true });
         }
       } catch {}
     }
@@ -620,18 +600,18 @@ export class SessionManager {
   async ensureScreencastRunning(entry) {
     if (entry.screencastActive) return;
     try {
-      const baseQuality = Number(config.screencastQuality) || 62;
-      const quality =
-        entry.clients.size > 1
-          ? Math.max(48, Math.min(58, baseQuality))
-          : Math.max(55, Math.min(68, baseQuality));
+      const quality = entry.clients.size > 1 ? 45 : 52;
+      const streamMaxW = Math.min(entry.viewportWidth, 960);
+      const streamMaxH = Math.round(
+        (entry.viewportHeight / Math.max(1, entry.viewportWidth)) * streamMaxW,
+      );
 
       await entry.cdp.send("Page.startScreencast", {
         format: "jpeg",
         quality,
-        maxWidth: entry.viewportWidth,
-        maxHeight: entry.viewportHeight,
-        everyNthFrame: 1,
+        maxWidth: streamMaxW,
+        maxHeight: streamMaxH,
+        everyNthFrame: 2,
       });
       entry.screencastActive = true;
     } catch (err) {

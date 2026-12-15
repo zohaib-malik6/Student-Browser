@@ -139,6 +139,7 @@ export default function LiveBrowserWorkspace({
   const imgRef = useRef(null);
   const frameBusyRef = useRef(false);
   const pendingFrameRef = useRef(null);
+  const lastFrameBlobRef = useRef(null);
   const lastFrameBase64Ref = useRef("");
   const pasteInputRef = useRef(null);
   const wsRef = useRef(null);
@@ -147,6 +148,7 @@ export default function LiveBrowserWorkspace({
   const viewportSyncTimerRef = useRef(null);
   const loadingFallbackTimerRef = useRef(null);
   const lastMoveSentRef = useRef(0);
+  const pointerDownRef = useRef(null);
   const manualCloseRef = useRef(false);
   const viewportRef = useRef({ width: 1280, height: 800 });
   const lastSentViewportRef = useRef({ width: 0, height: 0 });
@@ -342,7 +344,6 @@ export default function LiveBrowserWorkspace({
     if (!canvas || !base64Jpeg) return;
     lastFrameBase64Ref.current = base64Jpeg;
 
-    // Keep only the latest frame in buffer so slow connections never lag behind
     if (frameBusyRef.current && !forceRedraw) {
       pendingFrameRef.current = base64Jpeg;
       return;
@@ -374,7 +375,7 @@ export default function LiveBrowserWorkspace({
         }
       }
 
-      if (pendingFrameRef.current) {
+      if (typeof pendingFrameRef.current === "string") {
         const nextFrame = pendingFrameRef.current;
         pendingFrameRef.current = null;
         renderFrame(nextFrame, true);
@@ -383,7 +384,7 @@ export default function LiveBrowserWorkspace({
 
     img.onerror = () => {
       frameBusyRef.current = false;
-      if (pendingFrameRef.current) {
+      if (typeof pendingFrameRef.current === "string") {
         const nextFrame = pendingFrameRef.current;
         pendingFrameRef.current = null;
         renderFrame(nextFrame, true);
@@ -393,19 +394,82 @@ export default function LiveBrowserWorkspace({
     img.src = `data:image/jpeg;base64,${base64Jpeg}`;
   }, []);
 
-  useEffect(() => {
-    if (lastFrameBase64Ref.current) {
+  const renderBinaryFrame = useCallback(
+    async (blob, forceRedraw = false) => {
+      const canvas = canvasRef.current;
+      if (!canvas || !blob) return;
+      lastFrameBlobRef.current = blob;
+
+      if (frameBusyRef.current && !forceRedraw) {
+        pendingFrameRef.current = blob;
+        return;
+      }
+
+      frameBusyRef.current = true;
+      try {
+        if (typeof createImageBitmap === "function") {
+          const bitmap = await createImageBitmap(blob);
+          const activeCanvas = canvasRef.current;
+          if (activeCanvas) {
+            const ctx = activeCanvas.getContext("2d", { alpha: false });
+            if (ctx) {
+              if (
+                activeCanvas.width !== bitmap.width ||
+                activeCanvas.height !== bitmap.height
+              ) {
+                activeCanvas.width = bitmap.width;
+                activeCanvas.height = bitmap.height;
+              }
+              ctx.drawImage(
+                bitmap,
+                0,
+                0,
+                activeCanvas.width,
+                activeCanvas.height,
+              );
+              setHasFirstFrame(true);
+            }
+          }
+          bitmap.close();
+        } else {
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            const res = String(reader.result || "");
+            const b64 = res.split(",")[1];
+            if (b64) renderFrame(b64, true);
+          };
+          reader.readAsDataURL(blob);
+        }
+      } catch {
+      } finally {
+        frameBusyRef.current = false;
+        if (pendingFrameRef.current instanceof Blob) {
+          const nextBlob = pendingFrameRef.current;
+          pendingFrameRef.current = null;
+          renderBinaryFrame(nextBlob, true);
+        }
+      }
+    },
+    [renderFrame],
+  );
+
+  const redrawLastFrame = useCallback(() => {
+    if (lastFrameBlobRef.current) {
+      renderBinaryFrame(lastFrameBlobRef.current, true);
+    } else if (lastFrameBase64Ref.current) {
       renderFrame(lastFrameBase64Ref.current, true);
     }
-  }, [viewport.width, viewport.height, isFullscreen, renderFrame]);
+  }, [renderBinaryFrame, renderFrame]);
+
+  useEffect(() => {
+    redrawLastFrame();
+  }, [viewport.width, viewport.height, isFullscreen, redrawLastFrame]);
 
   useEffect(() => {
     const handleFullscreenChange = () => {
       const active = Boolean(document.fullscreenElement);
       setIsFullscreen(active);
-      if (lastFrameBase64Ref.current) {
-        renderFrame(lastFrameBase64Ref.current, true);
-      }
+      redrawLastFrame();
       if (active) {
         setTimeout(() => canvasRef.current?.focus(), 50);
       }
@@ -415,7 +479,7 @@ export default function LiveBrowserWorkspace({
     return () => {
       document.removeEventListener("fullscreenchange", handleFullscreenChange);
     };
-  }, [renderFrame]);
+  }, [redrawLastFrame]);
 
   useEffect(() => {
     if (!isFullscreen) return;
@@ -445,24 +509,18 @@ export default function LiveBrowserWorkspace({
           await el.requestFullscreen();
         }
         setIsFullscreen(true);
-        if (lastFrameBase64Ref.current) {
-          renderFrame(lastFrameBase64Ref.current, true);
-        }
+        redrawLastFrame();
         setTimeout(() => canvasRef.current?.focus(), 60);
       } else {
         if (document.fullscreenElement && document.exitFullscreen) {
           await document.exitFullscreen();
         }
         setIsFullscreen(false);
-        if (lastFrameBase64Ref.current) {
-          renderFrame(lastFrameBase64Ref.current, true);
-        }
+        redrawLastFrame();
       }
     } catch {
       setIsFullscreen((prev) => !prev);
-      if (lastFrameBase64Ref.current) {
-        renderFrame(lastFrameBase64Ref.current, true);
-      }
+      redrawLastFrame();
       setTimeout(() => canvasRef.current?.focus(), 60);
     }
   };
@@ -501,6 +559,7 @@ export default function LiveBrowserWorkspace({
     );
 
     const ws = new WebSocket(wsEndpoint);
+    ws.binaryType = "blob";
     wsRef.current = ws;
 
     ws.onopen = () => {
@@ -524,6 +583,11 @@ export default function LiveBrowserWorkspace({
     };
 
     ws.onmessage = (event) => {
+      if (event.data instanceof Blob) {
+        renderBinaryFrame(event.data);
+        return;
+      }
+
       let msg;
       try {
         msg = JSON.parse(event.data);
@@ -710,20 +774,21 @@ export default function LiveBrowserWorkspace({
     ticket,
     reconnectAttempt,
     renderFrame,
+    renderBinaryFrame,
     syncDeviceViewport,
     startVisualPageLoading,
     stopVisualPageLoading,
   ]);
 
-  // Accurately map mouse/touch coordinates to the actual rendered image area inside object-contain canvas
+  // Map mouse/touch coordinates to the REAL Playwright viewport (not downscaled stream width)
   const mapCanvasCoords = useCallback((clientX, clientY) => {
     const canvas = canvasRef.current;
     if (!canvas) return { x: 0, y: 0 };
     const rect = canvas.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return { x: 0, y: 0 };
 
-    const vw = canvas.width || viewportRef.current.width || 1280;
-    const vh = canvas.height || viewportRef.current.height || 800;
+    const vw = viewportRef.current.width || canvas.width || 1280;
+    const vh = viewportRef.current.height || canvas.height || 800;
 
     const containerAspect = rect.width / rect.height;
     const imageAspect = vw / vh;
@@ -885,6 +950,7 @@ export default function LiveBrowserWorkspace({
 
   const handleMouseMove = (e) => {
     if (!hasControl) return;
+    if (pointerDownRef.current) return;
     const now = performance.now();
     if (now - lastMoveSentRef.current < 180) return;
     lastMoveSentRef.current = now;
@@ -897,24 +963,50 @@ export default function LiveBrowserWorkspace({
     e.preventDefault();
     canvasRef.current?.focus({ preventScroll: true });
     const { x, y } = mapCanvasCoords(e.clientX, e.clientY);
-    sendControlInput({
-      action: "mousedown",
+    pointerDownRef.current = {
+      clientX: e.clientX,
+      clientY: e.clientY,
       x,
       y,
       button: mapButtonName(e.button),
-    });
+      dragStarted: false,
+    };
   };
 
   const handleMouseUp = (e) => {
     if (!hasControl) return;
     e.preventDefault();
+    const down = pointerDownRef.current;
+    pointerDownRef.current = null;
+
     const { x, y } = mapCanvasCoords(e.clientX, e.clientY);
-    sendControlInput({
-      action: "mouseup",
-      x,
-      y,
-      button: mapButtonName(e.button),
-    });
+    const btn = down?.button || mapButtonName(e.button);
+
+    if (
+      down &&
+      Math.abs(e.clientX - down.clientX) < 6 &&
+      Math.abs(e.clientY - down.clientY) < 6
+    ) {
+      sendControlInput({
+        action: "click",
+        x,
+        y,
+        button: btn,
+      });
+    } else if (down) {
+      sendControlInput({
+        action: "mousedown",
+        x: down.x,
+        y: down.y,
+        button: btn,
+      });
+      sendControlInput({
+        action: "mouseup",
+        x,
+        y,
+        button: btn,
+      });
+    }
   };
 
   const handleKeyDown = (e) => {
