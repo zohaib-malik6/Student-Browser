@@ -8,11 +8,31 @@ function sanitizeRedirectPath(rawPath) {
   if (
     typeof rawPath === "string" &&
     rawPath.startsWith("/") &&
-    !rawPath.startsWith("//")
+    !rawPath.startsWith("//") &&
+    !rawPath.includes("\\")
   ) {
     return rawPath;
   }
   return "";
+}
+
+function getPathnameOnly(path) {
+  return path.split("?")[0].split("#")[0];
+}
+
+function isAdminPath(path) {
+  const pathname = getPathnameOnly(path);
+  return pathname === "/admin" || pathname.startsWith("/admin/");
+}
+
+function isAuthPath(path) {
+  const pathname = getPathnameOnly(path);
+  return (
+    pathname === "/signin" ||
+    pathname === "/signup" ||
+    pathname === "/login" ||
+    pathname === "/register"
+  );
 }
 
 export default function SignInForm({ redirectTo = "" }) {
@@ -66,8 +86,17 @@ export default function SignInForm({ redirectTo = "" }) {
       }
 
       const safeTarget = sanitizeRedirectPath(redirectTo);
-      const destination =
-        safeTarget || (data.user?.role === "ADMIN" ? "/admin" : "/dashboard");
+      const validTarget =
+        safeTarget && !isAuthPath(safeTarget) ? safeTarget : "";
+      const isAdmin = data.user?.role === "ADMIN";
+
+      const destination = isAdmin
+        ? validTarget && isAdminPath(validTarget)
+          ? validTarget
+          : "/admin"
+        : validTarget && !isAdminPath(validTarget)
+          ? validTarget
+          : "/";
 
       router.push(destination);
       router.refresh();

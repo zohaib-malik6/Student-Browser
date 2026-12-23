@@ -16,7 +16,8 @@ function sanitizeRedirectPath(rawPath) {
   if (
     typeof rawPath === "string" &&
     rawPath.startsWith("/") &&
-    !rawPath.startsWith("//")
+    !rawPath.startsWith("//") &&
+    !rawPath.includes("\\")
   ) {
     return rawPath;
   }
@@ -148,7 +149,16 @@ export default function SignUpForm({ redirectTo = "" }) {
       }
 
       const safeTarget = sanitizeRedirectPath(redirectTo);
-      router.push(safeTarget || "/dashboard");
+      const pathnameOnly = safeTarget.split("?")[0].split("#")[0];
+      const blockedTarget =
+        pathnameOnly === "/admin" ||
+        pathnameOnly.startsWith("/admin/") ||
+        pathnameOnly === "/signin" ||
+        pathnameOnly === "/signup" ||
+        pathnameOnly === "/login" ||
+        pathnameOnly === "/register";
+
+      router.push(safeTarget && !blockedTarget ? safeTarget : "/");
       router.refresh();
     } catch {
       setErrorMsg("Network error. Please check your connection and try again.");
